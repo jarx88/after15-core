@@ -198,10 +198,18 @@ fn main() {
             }
         }
 
-        let today_data = jsonl::load_today_overtime(&config, false);
-        for (date, hours) in today_data.hours {
-            if date == today {
-                summary.hours.insert(date, hours);
+        // A manual edit of today wins over the live JSONL value, as in the web panel.
+        let today_manual = archive::load_summary_checked().is_ok_and(|file| {
+            file.days
+                .get(&today.to_string())
+                .is_some_and(|day| day.manual_override)
+        });
+        if !today_manual {
+            let today_data = jsonl::load_today_overtime(&config, false);
+            for (date, hours) in today_data.hours {
+                if date == today {
+                    summary.hours.insert(date, hours);
+                }
             }
         }
 
