@@ -42,6 +42,7 @@ async fn web_contract_and_mutations_are_isolated() {
         std::env::set_var("HOME", &root);
         std::env::set_var("XDG_DATA_HOME", root.join("data"));
         std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+        std::env::set_var("XDG_CACHE_HOME", root.join("cache"));
     }
     fs::write(data.join("daily_summary.json"), serde_json::to_vec_pretty(&json!({
         "version": 2,
@@ -68,6 +69,59 @@ async fn web_contract_and_mutations_are_isolated() {
     .unwrap();
 
     let app = web::router();
+
+    // ETag / 304 na stronie głównej
+    let index_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(index_resp.status(), StatusCode::OK);
+    let etag = index_resp.headers()["etag"].to_str().unwrap().to_string();
+    let not_mod = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("if-none-match", &etag)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+    for header_val in [
+        format!("W/{etag}"),
+        format!("\"other\", {etag}"),
+        "*".to_string(),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("if-none-match", &header_val)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED, "header={header_val}");
+    }
+    // Cudzy ETag zawierający przecinek i gwiazdkę wewnątrz cudzysłowów musi zwrócić 200 OK.
+    let quoted_star = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header("if-none-match", "\"x,*,y\"")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(quoted_star.status(), StatusCode::OK);
+
     let (status, month) = request(&app, "GET", "/api/month/2026-07", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(month["average_months"], 2);

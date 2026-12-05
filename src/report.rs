@@ -433,6 +433,69 @@ fn project_dir(base: &std::path::Path, name: &str) -> Option<std::path::PathBuf>
 /// Skasowany worktree nie ma już `.git`, więc wtedy szukamy najdłuższego prefiksu
 /// będącego istniejącym repo (`farmaster2-towary-refactor` → `farmaster2`).
 pub fn resolve_worktree_root(base: &std::path::Path, name: &str) -> String {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::{LazyLock, RwLock};
+    use std::time::SystemTime;
+
+    #[derive(Clone, PartialEq, Eq)]
+    enum MarkerStamp {
+        Missing,
+        Dir(u64, u64),
+        File(u64, u64, u64, Option<SystemTime>, i64, i64),
+    }
+
+    fn stat_marker(base: &std::path::Path, name: &str) -> MarkerStamp {
+        let Some(dir) = project_dir(base, name) else {
+            return MarkerStamp::Missing;
+        };
+        let Ok(meta) = std::fs::metadata(dir.join(".git")) else {
+            return MarkerStamp::Missing;
+        };
+        if meta.is_dir() {
+            MarkerStamp::Dir(meta.dev(), meta.ino())
+        } else {
+            MarkerStamp::File(
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.modified().ok(),
+                meta.ctime(),
+                meta.ctime_nsec(),
+            )
+        }
+    }
+
+    type CacheMap = HashMap<(std::path::PathBuf, String), (MarkerStamp, String)>;
+    static CACHE: LazyLock<RwLock<CacheMap>> = LazyLock::new(Default::default);
+
+    let stamp = stat_marker(base, name);
+    // Brakujący katalog (skasowany worktree) zależy od listy istniejących repo w `base`,
+    // więc dla `Missing` liczymy bez cache; dla istniejących repo/worktree walidujemy po `stat(.git)`.
+    if stamp == MarkerStamp::Missing {
+        return resolve_worktree_root_uncached(base, name);
+    }
+
+    let key = (base.to_path_buf(), name.to_string());
+    if let Some((cached_stamp, resolved)) = CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .filter(|(s, _)| *s == stamp)
+    {
+        let _ = cached_stamp;
+        return resolved.clone();
+    }
+
+    let resolved = resolve_worktree_root_uncached(base, name);
+    let mut guard = CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 512 {
+        guard.clear();
+    }
+    guard.insert(key, (stamp, resolved.clone()));
+    resolved
+}
+
+fn resolve_worktree_root_uncached(base: &std::path::Path, name: &str) -> String {
     if let Some(dir) = project_dir(base, name) {
         let git_marker = dir.join(".git");
         if git_marker.is_dir() {

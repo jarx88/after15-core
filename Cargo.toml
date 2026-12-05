@@ -25,6 +25,6 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]
-lto = true
+lto = "thin"
 strip = true
-opt-level = "z"
+opt-level = 3

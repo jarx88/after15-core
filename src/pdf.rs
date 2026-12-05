@@ -399,6 +399,21 @@ fn draw_rect(layer: &PdfLayerReference, x: f32, y: f32, w: f32, h: f32, color: (
 }
 
 fn load_font(doc: &PdfDocumentReference, filename: &str) -> Result<IndirectFontRef, String> {
+    use std::sync::{Arc, LazyLock, RwLock};
+    static FONT_CACHE: LazyLock<RwLock<HashMap<String, Arc<Vec<u8>>>>> =
+        LazyLock::new(Default::default);
+
+    if let Some(bytes) = FONT_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(filename)
+        .cloned()
+    {
+        return doc
+            .add_external_font(bytes.as_slice())
+            .map_err(|e| format!("Nie mozna dodac fontu: {}", e));
+    }
+
     let mut dirs: Vec<String> = FONT_DIRS.iter().map(|d| d.to_string()).collect();
     if let Some(home) = dirs::home_dir() {
         dirs.push(format!("{}/.local/share/fonts", home.display()));
@@ -408,11 +423,18 @@ fn load_font(doc: &PdfDocumentReference, filename: &str) -> Result<IndirectFontR
     for dir in dirs {
         let path = format!("{}/{}", dir, filename);
         if std::path::Path::new(&path).exists() {
-            let font_data = std::fs::read(&path)
-                .map_err(|e| format!("Nie mozna wczytac fontu {}: {}", path, e))?;
-            return doc
-                .add_external_font(&*font_data)
-                .map_err(|e| format!("Nie mozna dodac fontu: {}", e));
+            let font_data = Arc::new(
+                std::fs::read(&path)
+                    .map_err(|e| format!("Nie mozna wczytac fontu {}: {}", path, e))?,
+            );
+            let font_ref = doc
+                .add_external_font(font_data.as_slice())
+                .map_err(|e| format!("Nie mozna dodac fontu: {}", e))?;
+            FONT_CACHE
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(filename.to_string(), font_data);
+            return Ok(font_ref);
         }
     }
     Err(format!(

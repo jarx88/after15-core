@@ -3,7 +3,10 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, RwLock};
+use std::time::SystemTime;
 
 use crate::jsonl::ProjectHours;
 
@@ -11,7 +14,7 @@ pub fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, PartialEq)]
 pub struct DailySummaryFile {
     #[serde(default)]
     pub version: u32,
@@ -21,10 +24,12 @@ pub struct DailySummaryFile {
     pub months: BTreeMap<String, MonthEntry>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct DayEntry {
     pub hours: f64,
+    #[serde(default)]
     pub formatted: String,
+    #[serde(default)]
     pub shift: String,
     #[serde(default)]
     pub processed: bool,
@@ -42,9 +47,11 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct ProjectHoursEntry {
+    #[serde(default)]
     pub weekday_hours: f64,
+    #[serde(default)]
     pub weekend_hours: f64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub regular_hours: f64,
@@ -54,7 +61,7 @@ fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
-#[derive(Serialize, Deserialize, Clone, Default)]
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 pub struct MonthEntry {
     pub total_hours: f64,
     pub formatted: String,
@@ -134,6 +141,74 @@ pub fn try_lock_archive() -> Option<File> {
         .ok()?;
     file.try_lock_exclusive().ok()?;
     Some(file)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl FileStamp {
+    fn from_path(path: PathBuf, meta: &fs::Metadata) -> Self {
+        FileStamp {
+            path,
+            ino: meta.ino(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+type CachedSummary = (FileStamp, Arc<DailySummaryFile>);
+static SUMMARY_CACHE: LazyLock<RwLock<Option<CachedSummary>>> = LazyLock::new(Default::default);
+
+/// Wersja z cache w pamięci (kluczowana po `stat`: inode + rozmiar + mtime + ctime).
+/// Unika ponownego parsowania 150+ KB JSON przy każdym kliknięciu w panelu web.
+pub fn load_summary_cached() -> Result<Arc<DailySummaryFile>, String> {
+    let Some(path) = get_summary_path() else {
+        return Ok(Arc::new(DailySummaryFile::default()));
+    };
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Arc::new(DailySummaryFile {
+                version: 2,
+                days: BTreeMap::new(),
+                months: BTreeMap::new(),
+            }));
+        }
+        Err(e) => {
+            return Err(format!(
+                "Nie można odczytać daily_summary.json ({}): {}",
+                path.display(),
+                e
+            ));
+        }
+    };
+    let stamp = FileStamp::from_path(path, &meta);
+    if let Some((cached_stamp, summary)) = SUMMARY_CACHE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        && *cached_stamp == stamp
+    {
+        return Ok(Arc::clone(summary));
+    }
+    let parsed = Arc::new(load_summary_checked()?);
+    *SUMMARY_CACHE.write().unwrap_or_else(|e| e.into_inner()) =
+        Some((stamp, Arc::clone(&parsed)));
+    Ok(parsed)
+}
+
+pub fn invalidate_summary_cache() {
+    *SUMMARY_CACHE.write().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub fn load_summary() -> DailySummaryFile {
@@ -237,7 +312,11 @@ pub fn force_backup() -> Result<PathBuf, String> {
 
 const MAX_OVERTIME_PER_DAY: f64 = 24.0;
 
-pub fn save_summary(summary: &DailySummaryFile) -> Result<(), String> {
+pub fn summary_file_exists() -> bool {
+    get_summary_path().is_some_and(|p| p.exists())
+}
+
+pub fn validate_summary(summary: &DailySummaryFile) -> Result<(), String> {
     for (date_str, entry) in &summary.days {
         if entry.hours > MAX_OVERTIME_PER_DAY {
             return Err(format!(
@@ -246,6 +325,11 @@ pub fn save_summary(summary: &DailySummaryFile) -> Result<(), String> {
             ));
         }
     }
+    Ok(())
+}
+
+pub fn save_summary(summary: &DailySummaryFile) -> Result<(), String> {
+    validate_summary(summary)?;
 
     let Some(path) = get_summary_path() else {
         return Err("Cannot find data dir".to_string());
@@ -299,6 +383,7 @@ pub fn save_summary(summary: &DailySummaryFile) -> Result<(), String> {
 
     fs::write(&tmp_path, &content).map_err(|e| e.to_string())?;
     fs::rename(&tmp_path, &path).map_err(|e| e.to_string())?;
+    invalidate_summary_cache();
 
     Ok(())
 }
@@ -388,14 +473,18 @@ pub fn recalc_months(summary: &mut DailySummaryFile) {
 }
 
 pub fn session_exclusions() -> Vec<(NaiveDate, String)> {
-    load_summary()
+    let summary = load_summary_cached().unwrap_or_else(|e| {
+        eprintln!("[BŁĄD] {}", e);
+        std::process::exit(1);
+    });
+    summary
         .days
-        .into_iter()
+        .iter()
         .flat_map(|(key, day)| {
-            let date = NaiveDate::parse_from_str(&key, "%Y-%m-%d").ok();
+            let date = NaiveDate::parse_from_str(key, "%Y-%m-%d").ok();
             day.excluded_sessions
-                .into_iter()
-                .filter_map(move |key| date.map(|date| (date, key)))
+                .iter()
+                .filter_map(move |key| date.map(|date| (date, key.clone())))
         })
         .collect()
 }

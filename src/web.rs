@@ -2,25 +2,40 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Path, Query, State},
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
 };
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc};
 use chrono_tz::Europe::Warsaw;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    net::SocketAddr,
+    os::unix::fs::MetadataExt,
+    path::{Path as FsPath, PathBuf},
+    sync::{Arc, LazyLock, RwLock as StdRwLock},
+    time::{Instant, SystemTime},
+};
 use tokio::sync::Mutex;
 
 use crate::{archive, config, jsonl, jsonl_cache, overtime, pdf, report, schedule};
 
 const INDEX_HTML: &str = include_str!("web/index.html");
+static INDEX_ETAG: LazyLock<String> = LazyLock::new(|| {
+    let mut hasher = DefaultHasher::new();
+    INDEX_HTML.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
+});
 type ApiError = (StatusCode, String);
 
 #[derive(Clone)]
 struct AppState {
-    config: Arc<std::sync::RwLock<config::Config>>,
+    config: Arc<StdRwLock<config::Config>>,
     mutation: Arc<Mutex<()>>,
+    serve_mode: bool,
 }
 
 impl AppState {
@@ -29,9 +44,75 @@ impl AppState {
     }
 }
 
+fn etag_matches(headers: &HeaderMap, expected: &str) -> bool {
+    let expected_strong = expected.strip_prefix("W/").unwrap_or(expected).trim();
+    for raw in headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+    {
+        let s = raw.trim();
+        if s == "*" {
+            return true;
+        }
+        // Dzielimy po przecinkach tylko poza cudzysłowami (zgodnie z RFC 9110: `"x,*,y"` to jeden tag).
+        let mut in_quotes = false;
+        let mut start = 0usize;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '"' => in_quotes = !in_quotes,
+                ',' if !in_quotes => {
+                    let cand = s[start..i].trim();
+                    if cand.strip_prefix("W/").unwrap_or(cand).trim() == expected_strong {
+                        return true;
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        let cand = s[start..].trim();
+        if !cand.is_empty()
+            && cand.strip_prefix("W/").unwrap_or(cand).trim() == expected_strong
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn get_index(headers: HeaderMap) -> Response {
+    if etag_matches(&headers, INDEX_ETAG.as_str()) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, INDEX_ETAG.as_str()),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+        )
+            .into_response();
+    }
+    (
+        [
+            (header::ETAG, INDEX_ETAG.as_str()),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        Html(INDEX_HTML),
+    )
+        .into_response()
+}
+
 pub fn router() -> Router {
+    router_with_state(AppState {
+        config: Arc::new(StdRwLock::new(config::load_config())),
+        mutation: Arc::new(Mutex::new(())),
+        serve_mode: false,
+    })
+}
+
+fn router_with_state(state: AppState) -> Router {
     Router::new()
-        .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route("/", get(get_index))
         .route("/api/month/{month}", get(get_month))
         .route("/api/month/{month}/computed", get(get_month_computed))
         .route("/api/day/{date}", get(get_day).put(put_day))
@@ -79,10 +160,7 @@ pub fn router() -> Router {
                 .put(put_invoice_summary),
         )
         .route("/api/invoice/{month}/settled", post(post_invoice_settled))
-        .with_state(AppState {
-            config: Arc::new(std::sync::RwLock::new(config::load_config())),
-            mutation: Arc::new(Mutex::new(())),
-        })
+        .with_state(state)
 }
 
 pub fn serve(bind: &str) {
@@ -99,11 +177,20 @@ pub fn serve(bind: &str) {
                 std::process::exit(1);
             });
         println!("After15 web: http://{address}");
+        let state = AppState {
+            config: Arc::new(StdRwLock::new(config::load_config())),
+            mutation: Arc::new(Mutex::new(())),
+            serve_mode: true,
+        };
         tokio::spawn(auto_summary_loop());
-        tokio::task::spawn_blocking(warm_caches);
-        axum::serve(listener, router()).await.unwrap_or_else(|e| {
-            eprintln!("[BŁĄD] Serwer zakończył pracę: {e}");
-        });
+        tokio::spawn(background_refresh_loop(state.clone()));
+        let warm_state = state.clone();
+        tokio::task::spawn_blocking(move || warm_caches(&warm_state));
+        axum::serve(listener, router_with_state(state))
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("[BŁĄD] Serwer zakończył pracę: {e}");
+            });
     });
 }
 
@@ -514,11 +601,12 @@ async fn get_month(
     Path(month): Path<String>,
 ) -> Result<Json<MonthResponse>, ApiError> {
     let first = parse_month(&month)?;
-    tokio::task::spawn_blocking(move || {
+    let warm_state = state.clone();
+    let response = tokio::task::spawn_blocking(move || {
         let config = state.config();
-        let summary = archive::load_summary_checked().map_err(internal)?;
+        let summary = archive::load_summary_cached().map_err(internal)?;
         // presence only — fingerprint check would need a git scan per day
-        let git_summaries = load_git_summaries();
+        let git_summaries = load_git_summaries_cached();
         let mut days = Vec::new();
         for (date, hours, projects) in month_day_data(&summary, first, &config) {
             let key = date.to_string();
@@ -573,7 +661,11 @@ async fn get_month(
         }))
     })
     .await
-    .map_err(join_error)?
+    .map_err(join_error)??;
+    // Po szybkim zwróceniu kalendarza dogrzewamy w tle aktywne dni i historię gita tego miesiąca,
+    // żeby kliknięcie dowolnego dnia trafiło prosto w cache RAM.
+    spawn_warm_month(first, warm_state);
+    Ok(response)
 }
 
 #[derive(Serialize)]
@@ -591,7 +683,7 @@ async fn get_month_computed(
 ) -> Result<Json<MonthComputedResponse>, ApiError> {
     let first = parse_month(&month)?;
     tokio::task::spawn_blocking(move || {
-        let summary = archive::load_summary_checked().map_err(internal)?;
+        let summary = archive::load_summary_cached().map_err(internal)?;
         Ok(Json(month_computed(&summary, first, &state.config())))
     })
     .await
@@ -611,22 +703,19 @@ fn month_computed(
             .is_some_and(|day| day.manual_override || !day.excluded_sessions.is_empty())
     };
     let edited_dates: Vec<NaiveDate> = days.iter().map(|(date, ..)| *date).filter(edited).collect();
-    // Dni miesiąca dzielą duże pliki — parsujemy je raz dla wszystkich dni naraz.
-    jsonl_cache::prefetch(&jsonl_cache::index(JSONL_INDEX_MAX_AGE), &edited_dates);
-    // Dni bez edycji zostaja z archiwum jak w glownej sumie, wiec roznica to tylko edycje.
-    let hours: Vec<f64> = std::thread::scope(|scope| {
-        let jobs: Vec<_> = days
-            .iter()
-            .map(|(date, hours, _)| {
-                let job = edited(date)
-                    .then(|| scope.spawn(move || cached_compute_day(*date, config).hours));
-                (*hours, job)
-            })
-            .collect();
-        jobs.into_iter()
-            .map(|(hours, job)| job.map_or(hours, |job| job.join().unwrap()))
-            .collect()
-    });
+    let computed_map: HashMap<NaiveDate, f64> = if edited_dates.is_empty() {
+        HashMap::new()
+    } else {
+        let idx = jsonl_cache::index_for(config, JSONL_INDEX_MAX_AGE);
+        // Dni miesiąca dzielą duże pliki — parsujemy je raz dla wszystkich dni naraz.
+        jsonl_cache::prefetch(&idx, &edited_dates);
+        compute_days_parallel(&idx, &edited_dates, config)
+    };
+    // Dni bez edycji zostają z archiwum jak w głównej sumie, więc różnica to tylko edycje.
+    let hours: Vec<f64> = days
+        .iter()
+        .map(|(date, hours, _)| computed_map.get(date).copied().unwrap_or(*hours))
+        .collect();
     let total_hours = hours.iter().sum();
     MonthComputedResponse {
         total_hours,
@@ -634,15 +723,169 @@ fn month_computed(
     }
 }
 
-/// Po starcie serwera: wczytuje cache JSONL z dysku i liczy bieżący miesiąc,
-/// żeby pierwsze otwarcie panelu nie czekało na parsowanie.
-fn warm_caches() {
-    let Ok(summary) = archive::load_summary_checked() else {
+/// Równolegle wylicza (i zapisuje do `DAY_CACHE`) podane daty na wspólnej puli wątków.
+fn compute_days_parallel(
+    index: &Arc<jsonl_cache::JsonlIndex>,
+    dates: &[NaiveDate],
+    config: &config::Config,
+) -> HashMap<NaiveDate, f64> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if dates.len() <= 2 {
+        return dates
+            .iter()
+            .map(|&d| (d, cached_compute_day_with_index(index, d, config).hours))
+            .collect();
+    }
+    let dates_arc: Arc<Vec<NaiveDate>> = Arc::new(dates.to_vec());
+    let idx_arc = Arc::clone(index);
+    let cfg_arc = Arc::new(config.clone());
+    let next = Arc::new(AtomicUsize::new(0));
+    let out: Arc<std::sync::Mutex<Vec<(NaiveDate, f64)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::with_capacity(dates.len())));
+    let threads = jsonl::pool_size().min(dates.len());
+    {
+        let dates_arc = Arc::clone(&dates_arc);
+        let idx_arc = Arc::clone(&idx_arc);
+        let cfg_arc = Arc::clone(&cfg_arc);
+        let next = Arc::clone(&next);
+        let out = Arc::clone(&out);
+        jsonl::run_parallel(threads, move || {
+            let mut local = Vec::new();
+            while let Some(&date) = dates_arc.get(next.fetch_add(1, Ordering::Relaxed)) {
+                local.push((date, cached_compute_day_with_index(&idx_arc, date, &cfg_arc).hours));
+            }
+            if !local.is_empty() {
+                out.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+            }
+        });
+    }
+    match Arc::try_unwrap(out) {
+        Ok(m) => m.into_inner().unwrap_or_else(|e| e.into_inner()),
+        Err(arc) => std::mem::take(&mut *arc.lock().unwrap_or_else(|e| e.into_inner())),
+    }
+    .into_iter()
+    .collect()
+}
+
+fn active_month_dates(summary: &archive::DailySummaryFile, first: NaiveDate) -> Vec<NaiveDate> {
+    let mut dates = Vec::new();
+    let mut date = first;
+    let today = today();
+    while date.month() == first.month() {
+        let active = date == today
+            || summary
+                .days
+                .get(&date.to_string())
+                .is_some_and(|d| d.hours > 0.0 || d.manual_override || !d.excluded_sessions.is_empty());
+        if active {
+            dates.push(date);
+        }
+        date += Duration::days(1);
+    }
+    dates
+}
+
+fn warm_month_sync(first: NaiveDate, config: &config::Config) {
+    let Ok(summary) = archive::load_summary_cached() else {
         return;
     };
+    let dates = active_month_dates(&summary, first);
+    if !dates.is_empty() {
+        let index = jsonl_cache::index_for(config, JSONL_INDEX_MAX_AGE);
+        jsonl_cache::prefetch(&index, &dates);
+        let _ = compute_days_parallel(&index, &dates, config);
+    }
+    // Dogrzej git dla miesiąca (w miesiącu przejścia B2B oba filtry autora, jeśli się różnią).
+    let last_day = month_last_day(first);
+    let author_start = config.git_author_for(first);
+    let author_end = config.git_author_for(last_day);
+    let _ = get_month_git(first.year(), first.month(), None, author_end, config);
+    if author_start != author_end {
+        let _ = get_month_git(first.year(), first.month(), None, author_start, config);
+    }
+}
+
+static WARMED_MONTHS: LazyLock<std::sync::Mutex<HashMap<(i32, u32), Instant>>> =
+    LazyLock::new(Default::default);
+static ACTIVE_WARMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn spawn_warm_month(first: NaiveDate, state: AppState) {
+    use std::sync::atomic::Ordering;
+    if !state.serve_mode {
+        return;
+    }
+    const COOLDOWN: std::time::Duration = std::time::Duration::from_secs(45);
+    const MAX_CONCURRENT_WARMS: usize = 2;
+    let prev_active = ACTIVE_WARMS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_CONCURRENT_WARMS).then_some(n + 1)
+        });
+    if prev_active.is_err() {
+        return;
+    }
+    struct WarmGuard;
+    impl Drop for WarmGuard {
+        fn drop(&mut self) {
+            ACTIVE_WARMS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let guard_token = WarmGuard;
+    let key = (first.year(), first.month());
+    {
+        let mut guard = WARMED_MONTHS.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .get(&key)
+            .is_some_and(|at| at.elapsed() < COOLDOWN)
+        {
+            return;
+        }
+        if guard.len() >= 24 {
+            guard.retain(|_, at| at.elapsed() < COOLDOWN);
+            if guard.len() >= 24 {
+                guard.clear();
+            }
+        }
+        guard.insert(key, Instant::now());
+    }
+    tokio::task::spawn_blocking(move || {
+        let _guard = guard_token;
+        warm_month_sync(first, &state.config());
+    });
+}
+
+/// Po starcie serwera: wczytuje cache JSONL z dysku, rozgrzewa bieżący i poprzedni miesiąc
+/// (dni + git), a potem w tle z niską współbieżnością uzupełnia resztę historii w `jsonl-records.bin`.
+fn warm_caches(state: &AppState) {
+    let config = state.config();
+    let _ = crate::presence::current();
     let first = today().with_day(1).unwrap();
-    month_computed(&summary, first, &config::load_config());
+    warm_month_sync(first, &config);
+    if let Some(prev) = first.checked_sub_months(chrono::Months::new(1)) {
+        warm_month_sync(prev, &config);
+    }
     jsonl_cache::save_if_dirty();
+    // Raz po starcie dogrzewamy w tle pozostałe niesparsowane pliki historyczne (najnowsze najpierw),
+    // żeby kliknięcie dowolnego starszego miesiąca trafiało od razu w cache na dysku/RAM.
+    let index = jsonl_cache::index_for(&config, JSONL_INDEX_MAX_AGE);
+    jsonl_cache::warm_all_files(&index, 4);
+    jsonl_cache::save_if_dirty();
+}
+
+/// Utrzymuje indeks plików, obecność T3 i bieżący dzień zawsze ciepłe w tle,
+/// żeby otwarcie panelu po godzinach nieużytkowania odpowiadało natychmiast.
+async fn background_refresh_loop(state: AppState) {
+    tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    loop {
+        let refresh_state = state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let config = refresh_state.config();
+            let _ = crate::presence::current_with_max_age(std::time::Duration::ZERO);
+            let index = jsonl_cache::index_for(&config, std::time::Duration::ZERO);
+            cached_compute_day_with_index(&index, today(), &config);
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+    }
 }
 
 #[derive(Serialize, Clone)]
@@ -743,34 +986,90 @@ fn session_projects(session: &jsonl::Session, tracked_path: &str) -> Vec<Session
     projects
 }
 
-// ponytail: unbounded in-process map — clicked dates plus edited days of viewed months, restart clears it
-static DAY_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<NaiveDate, (u64, ComputedDay)>>> =
+struct CachedDay {
+    base_fp: u64,
+    max_record_ts: Option<i64>,
+    presence_fp: (u8, i64, u64),
+    computed: ComputedDay,
+}
+
+static DAY_CACHE: std::sync::LazyLock<std::sync::Mutex<HashMap<NaiveDate, CachedDay>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Jak długo widoki tylko do odczytu korzystają z indeksu plików JSONL bez
-/// ponownego skanu drzewa. Mutacje skanują zawsze, więc widzą stan bieżący.
-const JSONL_INDEX_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+/// ponownego skanu drzewa (pętla tła odświeża co 15s, mutacje skanują zawsze).
+const JSONL_INDEX_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(20);
 
-fn cached_compute_day(date: NaiveDate, config: &config::Config) -> ComputedDay {
-    let index = jsonl_cache::index(JSONL_INDEX_MAX_AGE);
-    // Nowy prompt w innym projekcie też poszerza okna obecności tego dnia.
-    let fingerprint = index.fingerprint(date)
-        ^ crate::presence::current().map_or(0, |presence| presence.prompt_count() as u64);
-    if let Some((cached_fp, cached)) = DAY_CACHE.lock().unwrap().get(&date) {
-        if *cached_fp == fingerprint {
-            return cached.clone();
+fn day_presence_fp(
+    active_presence: Option<&(i64, Arc<crate::presence::Presence>)>,
+    max_record_ts: Option<i64>,
+) -> (u8, i64, u64) {
+    match active_presence {
+        None => (0, 0, 0),
+        Some((from_sec, pres)) => {
+            let lo_sec = from_sec.saturating_sub(crate::presence::AFTER_SECONDS);
+            let hi_sec = match max_record_ts {
+                Some(ts) => ts.saturating_add(crate::presence::BEFORE_SECONDS),
+                None => lo_sec.saturating_sub(1),
+            };
+            (1, *from_sec, pres.fingerprint_for_range(lo_sec, hi_sec))
         }
     }
-    let computed = compute_sessions(
-        date,
-        config,
-        jsonl_cache::sessions_for_date(&index, date, config),
-        &[],
-    );
-    DAY_CACHE
-        .lock()
-        .unwrap()
-        .insert(date, (fingerprint, computed.clone()));
+}
+
+fn cached_compute_day(date: NaiveDate, config: &config::Config) -> ComputedDay {
+    let index = jsonl_cache::index_for(config, JSONL_INDEX_MAX_AGE);
+    cached_compute_day_with_index(&index, date, config)
+}
+
+fn cached_compute_day_with_index(
+    index: &jsonl_cache::JsonlIndex,
+    date: NaiveDate,
+    config: &config::Config,
+) -> ComputedDay {
+    // Ten sam snapshot obecności zasila sprawdzenie cache i obliczenie sesji (brak TOCTOU),
+    // a zakres obecności opiera się na faktycznym `max_record_ts` rekordów w tych plikach (bez heurystyki mtime).
+    let active_presence = crate::presence::active_filter(config);
+    let mut h = DefaultHasher::new();
+    index.fingerprint(date).hash(&mut h);
+    config.presence_from.hash(&mut h);
+    config
+        .effective_work_window(date)
+        .map(|w| (w.start, w.end))
+        .hash(&mut h);
+    config.shift_label(date).hash(&mut h);
+    config.is_b2b(date).hash(&mut h);
+    config.projects.tracked_path.hash(&mut h);
+    config.projects.excluded_projects.hash(&mut h);
+    config.projects.excluded_sources.hash(&mut h);
+    let base_fp = h.finish();
+    if let Some(cached) = DAY_CACHE.lock().unwrap().get(&date)
+        && cached.base_fp == base_fp
+        && cached.presence_fp == day_presence_fp(active_presence.as_ref(), cached.max_record_ts)
+    {
+        return cached.computed.clone();
+    }
+    let presence_ref = active_presence
+        .as_ref()
+        .map(|(from_sec, pres)| (*from_sec, pres.as_ref()));
+    let fetched = jsonl_cache::sessions_for_date_with_presence(index, date, config, presence_ref);
+    let computed = compute_sessions(date, config, fetched.sessions, &[]);
+    if fetched.complete {
+        let presence_fp = day_presence_fp(active_presence.as_ref(), fetched.max_record_ts);
+        let mut cache = DAY_CACHE.lock().unwrap();
+        if cache.len() >= 128 && !cache.contains_key(&date) {
+            cache.clear();
+        }
+        cache.insert(
+            date,
+            CachedDay {
+                base_fp,
+                max_record_ts: fetched.max_record_ts,
+                presence_fp,
+                computed: computed.clone(),
+            },
+        );
+    }
     computed
 }
 
@@ -878,7 +1177,7 @@ async fn get_day(
 }
 
 fn day_response(date: NaiveDate, config: &config::Config) -> Result<Json<DayResponse>, ApiError> {
-    let summary = archive::load_summary_checked().map_err(internal)?;
+    let summary = archive::load_summary_cached().map_err(internal)?;
     Ok(Json(day_payload(&summary, date, config)))
 }
 
@@ -1039,22 +1338,455 @@ async fn lock_day(
     .await
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct GitCommit {
     time: String,
     subject: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct GitProject {
     project: String,
     commits: Vec<GitCommit>,
 }
 
+#[derive(Clone)]
+struct MonthGitCommit {
+    committer_date: NaiveDate,
+    author_datetime: String,
+    subject: String,
+}
+
+#[derive(Clone)]
+struct MonthGitProject {
+    project: String,
+    commits: Vec<MonthGitCommit>,
+}
+
+struct MonthGitData {
+    by_day: HashMap<NaiveDate, Vec<GitProject>>,
+    projects: Vec<MonthGitProject>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MonthGitKey {
+    from: NaiveDate,
+    to: NaiveDate,
+    author: Option<String>,
+    repos_key: u64,
+}
+
+type MonthGitSlot = Arc<std::sync::Mutex<Option<(u64, Arc<MonthGitData>)>>>;
+
+static GIT_MONTH_CACHE: LazyLock<std::sync::Mutex<HashMap<MonthGitKey, MonthGitSlot>>> =
+    LazyLock::new(Default::default);
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RepoMonthKey {
+    path: PathBuf,
+    from: NaiveDate,
+    to: NaiveDate,
+    author: Option<String>,
+}
+
+type RepoMonthEntry = (u64, Option<MonthGitProject>);
+
+static GIT_REPO_MONTH_CACHE: LazyLock<std::sync::Mutex<HashMap<RepoMonthKey, RepoMonthEntry>>> =
+    LazyLock::new(Default::default);
+
+struct ReposFingerprintCache {
+    repos_key: u64,
+    checked_at: Instant,
+    repos: Vec<(PathBuf, u64)>,
+    fingerprint: u64,
+}
+
+static REPOS_FP_CACHE: LazyLock<std::sync::Mutex<Option<ReposFingerprintCache>>> =
+    LazyLock::new(Default::default);
+
+fn month_last_day(first: NaiveDate) -> NaiveDate {
+    first
+        .with_day(1)
+        .unwrap()
+        .checked_add_months(chrono::Months::new(1))
+        .map(|next| next - Duration::days(1))
+        .unwrap_or(first)
+}
+
+fn repos_config_key(home: &FsPath, config: &config::Config) -> u64 {
+    let mut h = DefaultHasher::new();
+    home.hash(&mut h);
+    config.projects.tracked_path.hash(&mut h);
+    config.projects.extra_git_paths.hash(&mut h);
+    h.finish()
+}
+
+fn hash_path_meta(path: &FsPath, h: &mut DefaultHasher) {
+    if let Ok(m) = fs::metadata(path) {
+        1u8.hash(h);
+        m.ino().hash(h);
+        m.len().hash(h);
+        m.modified().ok().hash(h);
+        m.ctime().hash(h);
+        m.ctime_nsec().hash(h);
+    } else {
+        0u8.hash(h);
+    }
+}
+
+fn hash_refs_dir(dir: &FsPath, max_depth: Option<usize>, skip_t3: bool, h: &mut DefaultHasher) {
+    hash_path_meta(dir, h);
+    let mut walk = walkdir::WalkDir::new(dir)
+        .follow_links(false)
+        .sort_by_file_name();
+    if let Some(depth) = max_depth {
+        walk = walk.max_depth(depth);
+    }
+    for entry in walk
+        .into_iter()
+        .filter_entry(|e| !(skip_t3 && e.depth() == 1 && e.file_name() == "t3"))
+        .flatten()
+    {
+        if entry.depth() == 0 {
+            continue;
+        }
+        entry
+            .path()
+            .strip_prefix(dir)
+            .unwrap_or(entry.path())
+            .hash(h);
+        hash_path_meta(entry.path(), h);
+    }
+}
+
+type ReposFingerprint = (u64, Vec<(PathBuf, u64)>, u64);
+
+fn discover_git_repos_and_fp(config: &config::Config) -> Result<ReposFingerprint, ApiError> {
+    const FP_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+    let home = dirs::home_dir().ok_or_else(|| internal("Brak katalogu domowego".into()))?;
+    let rkey = repos_config_key(&home, config);
+    {
+        let guard = REPOS_FP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = guard.as_ref()
+            && cache.repos_key == rkey
+            && cache.checked_at.elapsed() < FP_TTL
+        {
+            return Ok((rkey, cache.repos.clone(), cache.fingerprint));
+        }
+    }
+    // Brak katalogu z repo (świeża maszyna, test) = brak commitów, nie błąd.
+    // Zachowujemy pierwszeństwo repo z `tracked_path` przed `extra_git_paths`.
+    let mut tracked_repos: Vec<PathBuf> = fs::read_dir(home.join(&config.projects.tracked_path))
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    tracked_repos.retain(|path| path.join(".git").is_dir());
+    tracked_repos.sort();
+
+    let extra_repos: Vec<PathBuf> = config
+        .projects
+        .extra_git_paths
+        .iter()
+        .map(|p| home.join(p))
+        .filter(|path| path.join(".git").is_dir())
+        .collect();
+
+    let mut raw_repos = tracked_repos;
+    raw_repos.extend(extra_repos);
+
+    let mut repos = Vec::with_capacity(raw_repos.len());
+    let mut combined = DefaultHasher::new();
+    for repo in raw_repos {
+        let mut rh = DefaultHasher::new();
+        repo.hash(&mut rh);
+        let git_dir = repo.join(".git");
+        hash_path_meta(&git_dir.join("HEAD"), &mut rh);
+        hash_path_meta(&git_dir.join("packed-refs"), &mut rh);
+        hash_path_meta(&git_dir.join("logs/HEAD"), &mut rh);
+        hash_path_meta(&git_dir.join("shallow"), &mut rh);
+        // Rekurencyjnie całe `.git/refs` bez limitu głębokości (z wyłączeniem `refs/t3/*`).
+        hash_refs_dir(&git_dir.join("refs"), None, true, &mut rh);
+        // Reftable i powiązane worktree (detached HEAD / ich reflogi).
+        hash_refs_dir(&git_dir.join("reftable"), Some(3), false, &mut rh);
+        hash_refs_dir(&git_dir.join("worktrees"), Some(3), false, &mut rh);
+        let repo_fp = rh.finish();
+        repo.hash(&mut combined);
+        repo_fp.hash(&mut combined);
+        repos.push((repo, repo_fp));
+    }
+    let fp = combined.finish();
+    *REPOS_FP_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(ReposFingerprintCache {
+        repos_key: rkey,
+        checked_at: Instant::now(),
+        repos: repos.clone(),
+        fingerprint: fp,
+    });
+    Ok((rkey, repos, fp))
+}
+
+fn repo_commits_month(
+    path: &FsPath,
+    from: NaiveDate,
+    to: NaiveDate,
+    author: Option<&str>,
+) -> Result<Option<MonthGitProject>, String> {
+    let mut args: Vec<String> = vec![
+        "log".into(),
+        // t3 tworzy refs/t3/checkpoints/* przy każdej turze agenta. To nie są
+        // commity użytkownika, zaśmiecałyby podsumowanie AI.
+        "--exclude=refs/t3/*".into(),
+        "--all".into(),
+        "--since".into(),
+        format!("{from} 00:00:00"),
+        "--until".into(),
+        format!("{to} 23:59:59"),
+        "--date=format-local:%Y-%m-%d %H:%M".into(),
+        // %cd = data committera (wg niej filtruje --since/--until), %ad = data autora (wyświetlana).
+        "--pretty=format:%cd\t%ad\t%s".into(),
+    ];
+    if let Some(author) = author {
+        args.push(format!("--author={author}"));
+    } else {
+        args.push("--no-merges".into());
+    }
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(&args)
+        .output()
+        .map_err(|e| format!("git log ({}): {e}", path.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "git log ({}) zakończył się błędem {}: {}",
+            path.display(),
+            output.status,
+            stderr.trim()
+        ));
+    }
+    let commits: Vec<MonthGitCommit> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (cd, rest) = line.split_once('\t')?;
+            let (ad, subject) = rest.split_once('\t')?;
+            let committer_date = NaiveDate::parse_from_str(cd.get(..10)?, "%Y-%m-%d").ok()?;
+            Some(MonthGitCommit {
+                committer_date,
+                author_datetime: ad.to_string(),
+                subject: subject.chars().take(120).collect(),
+            })
+        })
+        .collect();
+    if commits.is_empty() {
+        return Ok(None);
+    }
+    let Some(name) = path.file_name() else {
+        return Ok(None);
+    };
+    Ok(Some(MonthGitProject {
+        project: name.to_string_lossy().to_string(),
+        commits,
+    }))
+}
+
+fn build_month_git_data(
+    repos: &[(PathBuf, u64)],
+    first: NaiveDate,
+    last: NaiveDate,
+    author: Option<&str>,
+    tracked_path: &str,
+) -> (MonthGitData, bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if repos.is_empty() {
+        return (
+            MonthGitData {
+                by_day: HashMap::new(),
+                projects: Vec::new(),
+            },
+            true,
+        );
+    }
+    let author_owned = author.map(str::to_owned);
+    let mut found: Vec<Option<MonthGitProject>> = vec![None; repos.len()];
+    let mut todo: Vec<(usize, &PathBuf, u64)> = Vec::new();
+    {
+        let cache = GIT_REPO_MONTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, (path, repo_fp)) in repos.iter().enumerate() {
+            let key = RepoMonthKey {
+                path: path.clone(),
+                from: first,
+                to: last,
+                author: author_owned.clone(),
+            };
+            if let Some((cached_fp, cached_proj)) = cache.get(&key)
+                && *cached_fp == *repo_fp
+            {
+                found[idx] = cached_proj.clone();
+            } else {
+                todo.push((idx, path, *repo_fp));
+            }
+        }
+    }
+
+    let mut all_ok = true;
+    if !todo.is_empty() {
+        // Osobny scope zamiast jsonl::WORKER_POOL: blokujące podprocesy `git` nigdy nie głodują JSONL/dni.
+        let next = AtomicUsize::new(0);
+        let computed = std::sync::Mutex::new(Vec::with_capacity(todo.len()));
+        let threads = todo.len().min(6);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    while let Some(&(idx, path, repo_fp)) =
+                        todo.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let res = repo_commits_month(path, first, last, author);
+                        local.push((idx, path.clone(), repo_fp, res));
+                    }
+                    if !local.is_empty() {
+                        computed
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(local);
+                    }
+                });
+            }
+        });
+        let fresh = computed.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut cache = GIT_REPO_MONTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        for (idx, path, repo_fp, res) in fresh {
+            match res {
+                Ok(proj) => {
+                    cache.insert(
+                        RepoMonthKey {
+                            path,
+                            from: first,
+                            to: last,
+                            author: author_owned.clone(),
+                        },
+                        (repo_fp, proj.clone()),
+                    );
+                    found[idx] = proj;
+                }
+                Err(err) => {
+                    // Jedno uszkodzone/zajęte repo nie blokuje pozostałych (ani FV), ale nie
+                    // zapisujemy go w cache — kolejne żądanie ponowi tylko to jedno repo.
+                    eprintln!("after15: {err}");
+                    all_ok = false;
+                }
+            }
+        }
+    }
+
+    // Nie deduplikujemy przed rozbiciem na dni/zakres: zachowujemy kolejność repo
+    // (`tracked_path` przed `extra_git_paths`), a `sort_by` + `dedup_by` idzie per dzień/zakres.
+    let projects: Vec<MonthGitProject> = found
+        .into_iter()
+        .flatten()
+        .map(|mut project| {
+            project.project = report::normalize_project_name(&project.project, tracked_path);
+            project
+        })
+        .collect();
+
+    let mut by_day: HashMap<NaiveDate, Vec<GitProject>> = HashMap::new();
+    for proj in &projects {
+        let mut day_buckets: HashMap<NaiveDate, Vec<GitCommit>> = HashMap::new();
+        for c in &proj.commits {
+            let time = c
+                .author_datetime
+                .split_once(' ')
+                .map(|(_, hm)| hm)
+                .unwrap_or(&c.author_datetime)
+                .to_string();
+            day_buckets
+                .entry(c.committer_date)
+                .or_default()
+                .push(GitCommit {
+                    time,
+                    subject: c.subject.clone(),
+                });
+        }
+        for (date, mut commits) in day_buckets {
+            commits.sort_by(|a, b| a.time.cmp(&b.time));
+            by_day.entry(date).or_default().push(GitProject {
+                project: proj.project.clone(),
+                commits,
+            });
+        }
+    }
+    for day_projects in by_day.values_mut() {
+        day_projects.sort_by(|a, b| a.project.cmp(&b.project));
+        day_projects.dedup_by(|a, b| a.project == b.project);
+    }
+    (MonthGitData { by_day, projects }, all_ok)
+}
+
+/// Jedno `git log` za cały miesiąc z cache per-repo i singleflight per zakres:
+/// równoległe `/git` + `/git-summary` oraz kolejne dni miesiąca korzystają z tego samego cache.
+fn get_month_git(
+    year: i32,
+    month: u32,
+    from_override: Option<NaiveDate>,
+    author: Option<&str>,
+    config: &config::Config,
+) -> Result<Arc<MonthGitData>, ApiError> {
+    let (rkey, repos, fp) = discover_git_repos_and_fp(config)?;
+    let month_first = NaiveDate::from_ymd_opt(year, month, 1)
+        .ok_or_else(|| internal("Nieprawidłowy miesiąc".into()))?;
+    let last = month_last_day(month_first);
+    // W miesiącu cutoveru B2B (np. 2026-09) zapytanie zaczyna się od `from_override` lub `b2b_from`.
+    let first = if let Some(ov) = from_override
+        && ov > month_first
+        && ov <= last
+    {
+        ov
+    } else if author.is_some()
+        && let Some(b2b_from) = config.billing.b2b_from
+        && b2b_from > month_first
+        && b2b_from <= last
+    {
+        b2b_from
+    } else {
+        month_first
+    };
+    let key = MonthGitKey {
+        from: first,
+        to: last,
+        author: author.map(str::to_owned),
+        repos_key: rkey,
+    };
+    let slot = {
+        let mut map = GIT_MONTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= 24 && !map.contains_key(&key) {
+            map.clear();
+        }
+        map.entry(key)
+            .or_insert_with(|| Arc::new(std::sync::Mutex::new(None)))
+            .clone()
+    };
+    let mut entry = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_fp, data)) = entry.as_ref()
+        && *cached_fp == fp
+    {
+        return Ok(Arc::clone(data));
+    }
+    let (built, all_ok) =
+        build_month_git_data(&repos, first, last, author, &config.projects.tracked_path);
+    let data = Arc::new(built);
+    if all_ok {
+        *entry = Some((fp, Arc::clone(&data)));
+    }
+    Ok(data)
+}
+
 /// `git log` w jednym repo za `from..=to`. `author` (dni B2B) odsiewa commity
-/// z konta pracowniczego i cudze, sciagniete przez pulla.
+/// z konta pracowniczego i cudze, ściągnięte przez pulla.
 fn repo_commits(
-    path: &std::path::Path,
+    path: &FsPath,
     from: NaiveDate,
     to: NaiveDate,
     author: Option<&str>,
@@ -1062,8 +1794,6 @@ fn repo_commits(
 ) -> Option<GitProject> {
     let mut args: Vec<String> = vec![
         "log".into(),
-        // t3 tworzy refs/t3/checkpoints/* przy kazdej turze agenta. To nie sa
-        // commity uzytkownika, zasmiecalyby podsumowanie AI.
         "--exclude=refs/t3/*".into(),
         "--all".into(),
         "--since".into(),
@@ -1076,8 +1806,6 @@ fn repo_commits(
     if let Some(author) = author {
         args.push(format!("--author={author}"));
     } else {
-        // Preserve legacy summaries. With an author filter, PR merges may be
-        // the only commits signed by that author (the work was done by agents).
         args.push("--no-merges".into());
     }
     let output = std::process::Command::new("git")
@@ -1107,7 +1835,14 @@ fn repo_commits(
 }
 
 fn collect_day_git(date: NaiveDate, config: &config::Config) -> Result<Vec<GitProject>, ApiError> {
-    collect_git_range(date, date, config.git_author_for(date), "%H:%M", config)
+    let data = get_month_git(
+        date.year(),
+        date.month(),
+        None,
+        config.git_author_for(date),
+        config,
+    )?;
+    Ok(data.by_day.get(&date).cloned().unwrap_or_default())
 }
 
 /// `git log` za `from..=to` we wszystkich repo z `~/<tracked_path>` i `extra_git_paths`.
@@ -1118,21 +1853,37 @@ fn collect_git_range(
     time_format: &str,
     config: &config::Config,
 ) -> Result<Vec<GitProject>, ApiError> {
-    let home = dirs::home_dir().ok_or_else(|| internal("Brak katalogu domowego".into()))?;
-    // Brak katalogu z repo (swieza maszyna, test) = brak commitow, nie blad.
-    let mut repos: Vec<std::path::PathBuf> = fs::read_dir(home.join(&config.projects.tracked_path))
-        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
-        .unwrap_or_default();
-    // Repozytoria spoza tracked_path, np. ~/after15-core.
-    repos.extend(config.projects.extra_git_paths.iter().map(|p| home.join(p)));
-    // Linked worktrees have a `.git` FILE — the main repo already lists
-    // their commits via --all, so only real `.git` dirs count.
-    repos.retain(|path| path.join(".git").is_dir());
-    // `git log` per repo równolegle; wyniki w kolejności repos, jak sekwencyjnie.
+    if from.year() == to.year() && from.month() == to.month() && time_format == "%Y-%m-%d %H:%M" {
+        let data = get_month_git(from.year(), from.month(), Some(from), author, config)?;
+        let mut out = Vec::new();
+        for proj in &data.projects {
+            let mut commits: Vec<GitCommit> = proj
+                .commits
+                .iter()
+                .filter(|c| c.committer_date >= from && c.committer_date <= to)
+                .map(|c| GitCommit {
+                    time: c.author_datetime.clone(),
+                    subject: c.subject.clone(),
+                })
+                .collect();
+            if commits.is_empty() {
+                continue;
+            }
+            commits.sort_by(|a, b| a.time.cmp(&b.time));
+            out.push(GitProject {
+                project: proj.project.clone(),
+                commits,
+            });
+        }
+        out.sort_by(|a, b| a.project.cmp(&b.project));
+        out.dedup_by(|a, b| a.project == b.project);
+        return Ok(out);
+    }
+    let (_, repos, _) = discover_git_repos_and_fp(config)?;
     let found: Vec<Option<GitProject>> = std::thread::scope(|scope| {
         let jobs: Vec<_> = repos
             .iter()
-            .map(|path| scope.spawn(move || repo_commits(path, from, to, author, time_format)))
+            .map(|(path, _)| scope.spawn(move || repo_commits(path, from, to, author, time_format)))
             .collect();
         jobs.into_iter()
             .map(|job| job.join().ok().flatten())
@@ -1164,13 +1915,69 @@ async fn get_day_git(
 
 // AI day summaries are billed per call — persist by commit-set hash so repeat
 // clicks and page/service restarts don't regenerate (and don't re-bill).
-fn git_summaries_path() -> Option<std::path::PathBuf> {
+fn git_summaries_path() -> Option<PathBuf> {
     dirs::data_dir()
         .or_else(|| dirs::home_dir().map(|p| p.join(".local/share")))
         .map(|p| p.join("claude-overtime/git_summaries.json"))
 }
 
-fn load_git_summaries() -> HashMap<String, (u64, String)> {
+#[derive(Clone, PartialEq, Eq)]
+struct SummariesFileStamp {
+    path: PathBuf,
+    ino: u64,
+    len: u64,
+    modified: Option<SystemTime>,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+type GitSummariesMap = HashMap<String, (u64, String)>;
+type CachedGitSummaries = (SummariesFileStamp, Arc<GitSummariesMap>);
+static GIT_SUMMARIES_CACHE: LazyLock<StdRwLock<Option<CachedGitSummaries>>> =
+    LazyLock::new(Default::default);
+
+fn load_git_summaries_cached() -> Arc<GitSummariesMap> {
+    let Some(path) = git_summaries_path() else {
+        return Arc::default();
+    };
+    load_git_summaries_cached_from(&path, &GIT_SUMMARIES_CACHE)
+}
+
+fn load_git_summaries_cached_from(
+    path: &FsPath,
+    cache: &StdRwLock<Option<CachedGitSummaries>>,
+) -> Arc<GitSummariesMap> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Arc::default();
+    };
+    let stamp = SummariesFileStamp {
+        path: path.to_path_buf(),
+        ino: meta.ino(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    };
+    if let Some((cached_stamp, map)) = cache
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        && *cached_stamp == stamp
+    {
+        return Arc::clone(map);
+    }
+    let Ok(content) = fs::read_to_string(path) else {
+        return Arc::default();
+    };
+    let Ok(map) = serde_json::from_str::<GitSummariesMap>(&content) else {
+        return Arc::default();
+    };
+    let parsed: Arc<GitSummariesMap> = Arc::new(map);
+    *cache.write().unwrap_or_else(|e| e.into_inner()) = Some((stamp, Arc::clone(&parsed)));
+    parsed
+}
+
+fn load_git_summaries() -> GitSummariesMap {
     git_summaries_path()
         .and_then(|p| fs::read_to_string(p).ok())
         .and_then(|c| serde_json::from_str(&c).ok())
@@ -1178,8 +1985,7 @@ fn load_git_summaries() -> HashMap<String, (u64, String)> {
 }
 
 // Jeden zamek na plik — read-modify-write z dwoch requestow nie moze sie nadpisac.
-static SUMMARIES_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
-    std::sync::LazyLock::new(Default::default);
+static SUMMARIES_LOCK: LazyLock<std::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 /// Dopisuje jedno podsumowanie. Zapis po kazdym udanym wywolaniu AI, zeby blad
 /// kolejnego repo nie kasowal tego, za co user juz zaplacil.
@@ -1190,12 +1996,18 @@ fn store_git_summary(key: String, fingerprint: u64, summary: &str) {
     save_git_summaries(&stored);
 }
 
-fn save_git_summaries(map: &HashMap<String, (u64, String)>) {
+fn save_git_summaries(map: &GitSummariesMap) {
     if let Some(path) = git_summaries_path() {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(path, serde_json::to_string(map).unwrap_or_default());
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        if fs::write(&tmp, serde_json::to_string(map).unwrap_or_default()).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+        *GIT_SUMMARIES_CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1487,13 +2299,15 @@ async fn get_git_summary(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let date = parse_date(&date)?;
     tokio::task::spawn_blocking(move || {
+        let stored = load_git_summaries_cached();
+        let key = date.to_string();
+        let Some((cached_fp, cached_text)) = stored.get(&key) else {
+            return Ok(Json(serde_json::json!({"summary": Option::<String>::None})));
+        };
         let config = state.config();
         let projects = collect_day_git(date, &config)?;
-        let stored = load_git_summaries();
-        let summary = stored
-            .get(&date.to_string())
-            .filter(|(fp, _)| *fp == git_fingerprint(&projects, config.git_author_for(date)))
-            .map(|(_, s)| s.clone());
+        let summary = (*cached_fp == git_fingerprint(&projects, config.git_author_for(date)))
+            .then(|| cached_text.clone());
         Ok(Json(serde_json::json!({"summary": summary})))
     })
     .await
@@ -1508,7 +2322,7 @@ fn ensure_git_summary(date: NaiveDate, config: &config::Config) -> Result<String
         return Ok("Brak commitów tego dnia.".to_string());
     }
     let fingerprint = git_fingerprint(&projects, config.git_author_for(date));
-    let stored = load_git_summaries();
+    let stored = load_git_summaries_cached();
     if let Some((cached_fp, cached)) = stored.get(&date.to_string()) {
         if *cached_fp == fingerprint {
             return Ok(cached.clone());
@@ -1643,7 +2457,7 @@ where
     let config = state.config();
     tokio::task::spawn_blocking(move || {
         // Akcja ma widzieć bieżące JSONL, nie indeks sprzed kilku sekund.
-        jsonl_cache::index(std::time::Duration::ZERO);
+        jsonl_cache::index_for(&config, std::time::Duration::ZERO);
         let _archive_lock = archive::try_lock_archive().ok_or_else(lock_unavailable)?;
         let mut summary = archive::load_summary_checked().map_err(internal)?;
         operation(&mut summary, &config).map_err(internal)?;
@@ -1669,12 +2483,22 @@ async fn rebuild(
     let _guard = mutation.lock().await;
     tokio::task::spawn_blocking(move || {
         let _archive_lock = archive::try_lock_archive().ok_or_else(lock_unavailable)?;
+        if recent_days.is_none() {
+            // Pełne „Przelicz z JSONL” czyści cache przed rebuildem, więc po nim cache jest już ciepły.
+            clear_day_caches(true);
+        }
         let stats = crate::rebuild_archive(&state.config(), false, recent_days)
-            .map(Json)
-            .map_err(internal);
-        // Pełne „Przelicz z JSONL” odrzuca też zapis cache na dysku.
-        clear_day_caches(recent_days.is_none());
-        stats
+            .map_err(internal)?;
+        if let Some(days) = recent_days {
+            if stats.saved || stats.changed > 0 {
+                let cutoff = today() - Duration::days(days);
+                DAY_CACHE.lock().unwrap().retain(|date, _| *date < cutoff);
+            }
+        } else {
+            DAY_CACHE.lock().unwrap().clear();
+        }
+        jsonl_cache::save_if_dirty();
+        Ok(Json(stats))
     })
     .await
     .map_err(join_error)?
@@ -1762,7 +2586,7 @@ fn month_average(summary: &archive::DailySummaryFile) -> (f64, usize) {
 
 async fn get_months() -> Result<Json<MonthsResponse>, ApiError> {
     tokio::task::spawn_blocking(move || {
-        let summary = archive::load_summary_checked().map_err(internal)?;
+        let summary = archive::load_summary_cached().map_err(internal)?;
         let current = current_month();
         let months: Vec<MonthsRow> = this_year_months(&summary)
             .map(|(key, month)| MonthsRow {
@@ -1796,7 +2620,7 @@ async fn get_projects(
         .filter(|mode| mode == "overtime" || mode == "all")
         .ok_or_else(|| bad_request("tryb (użyj overtime lub all)", "mode"))?;
     tokio::task::spawn_blocking(move || {
-        let summary = archive::load_summary_checked().map_err(internal)?;
+        let summary = archive::load_summary_cached().map_err(internal)?;
         let full = mode == "all";
         let config = state.config();
         let mut projects = summary_projects(&summary);
@@ -1883,7 +2707,7 @@ async fn get_pdf(
     let _guard = mutation.lock().await;
     tokio::task::spawn_blocking(move || {
         let _archive_lock = archive::try_lock_archive().ok_or_else(lock_unavailable)?;
-        let summary = archive::load_summary_checked().map_err(internal)?;
+        let summary = archive::load_summary_cached().map_err(internal)?;
         let path = pdf::generate_pdf(&summary_projects(&summary), &state.config(), Some(&month))
             .map_err(internal)?;
         let bytes = fs::read(path).map_err(|e| internal(e.to_string()))?;
@@ -2014,7 +2838,7 @@ fn invoice_data(
     config: &config::Config,
     generate: bool,
 ) -> Result<(Vec<pdf::InvoiceRow>, Vec<String>), ApiError> {
-    let summary = archive::load_summary_checked().map_err(internal)?;
+    let summary = archive::load_summary_cached().map_err(internal)?;
     let mut rows = invoice_rows(&month_day_data(&summary, first, config), config);
     let mut errors = Vec::new();
     let Some((from, to)) = b2b_month_range(first, config) else {
@@ -2025,7 +2849,7 @@ fn invoice_data(
     }
     let author = config.git_author_for(from);
     let git = collect_git_range(from, to, author, "%Y-%m-%d %H:%M", config)?;
-    let stored = load_git_summaries();
+    let stored = load_git_summaries_cached();
     let history = load_invoice_history()?;
     for row in &mut rows {
         let Some(project) = git.iter().find(|p| p.project == row.project) else {
@@ -2419,7 +3243,7 @@ async fn post_invoice_settled(
             &input.summary,
             config.billing.hourly_net,
         )?;
-        let archived = archive::load_summary_checked().map_err(internal)?;
+        let archived = archive::load_summary_cached().map_err(internal)?;
         if !invoice_rows(&month_day_data(&archived, first, &config), &config)
             .iter()
             .any(|row| row.project == project)
@@ -2625,7 +3449,8 @@ async fn put_shift(
         fs::write(&path, serde_json::to_string_pretty(&root).unwrap())
             .map_err(|e| internal(e.to_string()))?;
         *state.config.write().unwrap() = config::load_config();
-        clear_day_caches(false);
+        // Zmiana grafiku wpływa tylko na okna pracy w DAY_CACHE, nie na sparsowane JSONL.
+        DAY_CACHE.lock().unwrap().clear();
         Ok(Json(serde_json::json!({"ok": true})))
     })
     .await
@@ -2838,5 +3663,72 @@ mod tests {
         assert_eq!(result[0].display_hours, 1.5);
         assert_eq!(result[0].amount, 210.0);
         assert_eq!(result[0].summary.as_deref(), Some("Opis alpha"));
+    }
+
+    #[test]
+    fn hash_refs_dir_detects_deep_refs_and_skips_t3() {
+        use super::*;
+        let root = std::env::temp_dir().join(format!(
+            "after15-refs-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let deep = root.join("heads/a/b/c/d/e/f/g/h/i/j");
+        let t3 = root.join("t3/checkpoints");
+        fs::create_dir_all(&deep).unwrap();
+        fs::create_dir_all(&t3).unwrap();
+        let ref_file = deep.join("branch");
+        fs::write(&ref_file, "1111111\n").unwrap();
+
+        let fp = || {
+            let mut h = DefaultHasher::new();
+            hash_refs_dir(&root, None, true, &mut h);
+            h.finish()
+        };
+        let before = fp();
+        fs::write(t3.join("cp1"), "abc\n").unwrap();
+        assert_eq!(before, fp(), "refs/t3/* must not affect fingerprint");
+
+        fs::write(&ref_file, "2222222222\n").unwrap();
+        assert_ne!(before, fp(), "deep ref (>8 levels) must invalidate fingerprint");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_month_git_data_skips_broken_repo_and_marks_incomplete() {
+        use super::*;
+        let broken = std::env::temp_dir().join(format!(
+            "after15-not-a-repo-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&broken);
+        fs::create_dir_all(&broken).unwrap();
+        let first = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let last = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let (data, all_ok) = build_month_git_data(&[(broken.clone(), 42)], first, last, None, "Programowanie");
+        assert!(!all_ok);
+        assert!(data.projects.is_empty());
+        assert!(data.by_day.is_empty());
+        let _ = fs::remove_dir_all(&broken);
+    }
+
+    #[test]
+    fn load_git_summaries_cached_does_not_cache_invalid_json() {
+        use super::*;
+        let path = std::env::temp_dir().join(format!(
+            "after15-summaries-test-{}.json",
+            std::process::id()
+        ));
+        let cache = StdRwLock::new(None);
+        fs::write(&path, "{broken json").unwrap();
+        let first = load_git_summaries_cached_from(&path, &cache);
+        assert!(first.is_empty());
+        assert!(cache.read().unwrap().is_none(), "invalid JSON must not populate cache");
+
+        fs::write(&path, r#"{"2026-12-05":[123,"Gotowe"]}"#).unwrap();
+        let second = load_git_summaries_cached_from(&path, &cache);
+        assert_eq!(second.get("2026-12-05"), Some(&(123, "Gotowe".to_string())));
+        assert!(cache.read().unwrap().is_some());
+        let _ = fs::remove_file(&path);
     }
 }

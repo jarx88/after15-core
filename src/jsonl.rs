@@ -1,11 +1,18 @@
-use chrono::{Local, NaiveDate, NaiveDateTime};
+use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
+use chrono_tz::Europe::Warsaw;
 use serde::Deserialize;
-use std::borrow::Borrow;
-use std::collections::HashMap;
+use std::any::Any;
+use std::borrow::{Borrow, Cow};
+use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::SystemTime;
 use walkdir::WalkDir;
 
@@ -28,32 +35,58 @@ pub struct Session {
     pub has_codex: bool,
 }
 
+/// Cienki wrapper wymuszający faktyczne pożyczenie `Cow::Borrowed` wewnątrz `Option<...>`.
 #[derive(Deserialize)]
-struct JsonlEntry {
-    timestamp: Option<String>,
-    #[serde(rename = "sessionId")]
-    #[allow(dead_code)]
-    session_id: Option<String>,
-    #[serde(rename = "type")]
-    entry_type: Option<String>,
-    tool_input: Option<ToolInput>,
-    cwd: Option<String>,
+#[serde(transparent)]
+struct BorrowedStr<'a>(#[serde(borrow)] Cow<'a, str>);
+
+impl std::ops::Deref for BorrowedStr<'_> {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl BorrowedStr<'_> {
+    #[inline]
+    fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+#[derive(Deserialize)]
+struct JsonlEntry<'a> {
+    #[serde(borrow)]
+    timestamp: Option<BorrowedStr<'a>>,
+    #[serde(rename = "type", borrow)]
+    entry_type: Option<BorrowedStr<'a>>,
+    #[serde(rename = "sessionId", borrow)]
+    _session_id: Option<BorrowedStr<'a>>,
+    #[serde(borrow)]
+    tool_input: Option<ToolInput<'a>>,
+    #[serde(borrow)]
+    cwd: Option<BorrowedStr<'a>>,
     // Lekki typ zamiast serde_json::Value: serde przeskakuje resztę payloadu
     // bez budowania drzewa. Przy 5 GB JSONL to różnica rzędu wielkości.
-    payload: Option<CodexPayload>,
+    #[serde(borrow)]
+    payload: Option<CodexPayload<'a>>,
 }
 
 #[derive(Deserialize)]
-struct CodexPayload {
-    cwd: Option<String>,
+struct CodexPayload<'a> {
+    #[serde(borrow)]
+    cwd: Option<BorrowedStr<'a>>,
 }
 
 #[derive(Deserialize)]
-struct ToolInput {
-    #[serde(rename = "filePath")]
-    file_path: Option<String>,
-    path: Option<String>,
-    workdir: Option<String>,
+struct ToolInput<'a> {
+    #[serde(rename = "filePath", borrow)]
+    file_path: Option<BorrowedStr<'a>>,
+    #[serde(borrow)]
+    path: Option<BorrowedStr<'a>>,
+    #[serde(borrow)]
+    workdir: Option<BorrowedStr<'a>>,
 }
 
 /// Treść wiadomości — parsowana osobno, raz na plik (patrz `is_t3_metadata_prompt`),
@@ -112,6 +145,77 @@ fn resolve_day_hours(manual_override: bool, stored_hours: f64, recalculated_hour
     } else {
         recalculated_hours
     }
+}
+
+pub fn daily_summary_data_from_file(
+    summary: &crate::archive::DailySummaryFile,
+    config: &Config,
+    debug: bool,
+) -> DailySummaryData {
+    let mut result = DailySummaryData {
+        hours: HashMap::new(),
+        projects: HashMap::new(),
+    };
+
+    for (date_str, day_data) in &summary.days {
+        if let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
+            if let Some(projects) = &day_data.projects {
+                let mut day_projects: HashMap<String, ProjectHours> = HashMap::new();
+                let mut recalculated_hours = 0.0;
+                let all_hours: f64 = projects
+                    .values()
+                    .map(|h| h.weekday_hours + h.weekend_hours)
+                    .sum();
+                for (proj_name, proj_hours) in projects {
+                    if config.is_source_excluded(proj_name) {
+                        continue;
+                    }
+                    let normalized =
+                        normalize_project_name(proj_name, &config.projects.tracked_path);
+                    if config.projects.excluded_projects.contains(&normalized) {
+                        continue;
+                    }
+                    recalculated_hours += proj_hours.weekday_hours + proj_hours.weekend_hours;
+                    let canonical = canonical_project_key(proj_name);
+                    let entry = day_projects.entry(canonical).or_default();
+                    entry.weekday_hours += proj_hours.weekday_hours;
+                    entry.weekend_hours += proj_hours.weekend_hours;
+                    entry.regular_hours += proj_hours.regular_hours;
+                }
+                let day_hours =
+                    resolve_day_hours(day_data.manual_override, day_data.hours, recalculated_hours);
+                let scale = if day_data.manual_override && all_hours > 0.0 {
+                    day_hours / all_hours
+                } else {
+                    1.0
+                };
+                if scale != 1.0 {
+                    for entry in day_projects.values_mut() {
+                        entry.weekday_hours *= scale;
+                        entry.weekend_hours *= scale;
+                    }
+                }
+                if day_hours > 0.0 {
+                    result.hours.insert(date, day_hours);
+                }
+                if !day_projects.is_empty() {
+                    result.projects.insert(date, day_projects);
+                }
+            } else if day_data.hours > 0.0 {
+                result.hours.insert(date, day_data.hours);
+            }
+        }
+    }
+
+    if debug {
+        eprintln!(
+            "[DEBUG] Loaded {} days from daily_summary ({} with projects)",
+            result.hours.len(),
+            result.projects.len()
+        );
+    }
+
+    result
 }
 
 pub fn load_daily_summary_full(config: &Config, debug: bool) -> DailySummaryData {
@@ -231,21 +335,22 @@ pub fn load_daily_summary_full(config: &Config, debug: bool) -> DailySummaryData
 
 pub fn find_recent_jsonl_files(days: i64, debug: bool) -> Vec<PathBuf> {
     let cutoff = Local::now().date_naive() - chrono::Duration::days(days);
-    find_jsonl_files(Some(cutoff), None, debug)
+    find_jsonl_files(Some(cutoff), None, None, debug)
 }
 
 pub fn find_all_jsonl_files(debug: bool) -> Vec<PathBuf> {
-    find_jsonl_files(None, None, debug)
+    find_jsonl_files(None, None, None, debug)
 }
 
 /// Pliki, które mogą zawierać rekordy z `date`: zmodyfikowane najwcześniej dzień
 /// wcześniej i utworzone najpóźniej 2 dni później — plik powstały po tej dacie
 /// nie mógł zapisać jej rekordów. Bez tego filtru dzień sprzed miesiąca ciągnie
 /// wszystkie sesje z ostatniego miesiąca (~1 GB) zamiast kilkudziesięciu MB.
-fn files_touching_date(date: NaiveDate, debug: bool) -> Vec<PathBuf> {
+fn files_touching_date(date: NaiveDate, config: Option<&Config>, debug: bool) -> Vec<PathBuf> {
     find_jsonl_files(
         Some(date - chrono::Duration::days(1)),
         Some(date + chrono::Duration::days(2)),
+        config,
         debug,
     )
 }
@@ -279,12 +384,16 @@ pub(crate) fn passes_date_filter(
     true
 }
 
-/// Lokalna północ danego dnia jako `SystemTime` — granice liczymy raz, żeby nie
-/// konwertować stref czasowych dla każdego z ~14 tys. plików w drzewie.
+/// Północ warszawska danego dnia jako `SystemTime` — spójna z `Europe/Warsaw`
+/// w całym projekcie (także przy `TZ=UTC`).
+pub(crate) fn local_midnight_for(date: NaiveDate) -> std::time::SystemTime {
+    local_midnight(date)
+}
+
 fn local_midnight(date: NaiveDate) -> std::time::SystemTime {
     let seconds = date
         .and_hms_opt(0, 0, 0)
-        .and_then(|dt| dt.and_local_timezone(Local).earliest())
+        .and_then(|dt| Warsaw.from_local_datetime(&dt).earliest())
         .map(|dt| dt.timestamp())
         .unwrap_or(0);
     let offset = std::time::Duration::from_secs(seconds.unsigned_abs());
@@ -302,11 +411,174 @@ const SEARCH_DIRS: [&str; 4] = [
     ".codex/archived_sessions",
 ];
 
+/// Wspólna pula wątków roboczych — zapobiega mnożeniu aren alokatora glibc
+/// przy częstych skanach/parsowaniach i eliminuje koszt tworzenia wątków OS.
+struct WorkerPool {
+    shared: Arc<PoolShared>,
+    size: usize,
+}
+
+thread_local! {
+    static IN_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+static WORKER_POOL: LazyLock<WorkerPool> = LazyLock::new(|| {
+    let size = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 8))
+        .unwrap_or(4);
+    WorkerPool::new(size)
+});
+
+struct PoolShared {
+    queue: Mutex<VecDeque<Box<dyn FnOnce() + Send + 'static>>>,
+    wake: Condvar,
+}
+
+impl WorkerPool {
+    fn new(size: usize) -> Self {
+        let shared = Arc::new(PoolShared {
+            queue: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
+        });
+        for _ in 0..size {
+            let shared = Arc::clone(&shared);
+            let _ = std::thread::Builder::new()
+                .name("after15-worker".into())
+                .spawn(move || {
+                    IN_WORKER.with(|flag| flag.set(true));
+                    loop {
+                        let task = {
+                            let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(task) = queue.pop_front() {
+                                    break task;
+                                }
+                                queue = shared.wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let _ = panic::catch_unwind(AssertUnwindSafe(task));
+                    }
+                });
+        }
+        WorkerPool { shared, size }
+    }
+}
+
+pub(crate) fn pool_size() -> usize {
+    WORKER_POOL.size
+}
+
+/// Uruchamia do `concurrency` kopii `work` równolegle na stałej puli wątków i czeka na zakończenie.
+/// Wątek wywołujący również wykonuje `work()`, a po wyczerpaniu pracy anuluje zadania czekające
+/// jeszcze w kolejce — dzięki temu aktywny request HTTP nigdy nie głoduje za wolnym dogrzewaniem w tle.
+/// Przy wywołaniu zagnieżdżonym (już wewnątrz puli) wykonuje pracę synchronicznie bez zakleszczenia.
+/// Panika w którymkolwiek zadaniu jest propagowana do wywołującego, a wątki puli pozostają sprawne.
+pub(crate) fn run_parallel<F>(concurrency: usize, work: F)
+where
+    F: Fn() + Send + Sync + 'static,
+{
+    struct BatchState {
+        started: usize,
+        finished: usize,
+        cancelled: bool,
+        panic_payload: Option<Box<dyn Any + Send>>,
+    }
+    struct Batch {
+        state: Mutex<BatchState>,
+        done: Condvar,
+    }
+    struct FinishGuard<'a>(&'a Batch);
+    impl Drop for FinishGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.finished += 1;
+            if st.cancelled && st.finished == st.started {
+                self.0.done.notify_all();
+            }
+        }
+    }
+
+    let workers = concurrency.min(pool_size());
+    if workers <= 1 || IN_WORKER.with(Cell::get) {
+        work();
+        return;
+    }
+    let shared = &WORKER_POOL.shared;
+    let work = Arc::new(work);
+    let batch = Arc::new(Batch {
+        state: Mutex::new(BatchState {
+            started: 0,
+            finished: 0,
+            cancelled: false,
+            panic_payload: None,
+        }),
+        done: Condvar::new(),
+    });
+    {
+        let mut queue = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..(workers - 1) {
+            let work = Arc::clone(&work);
+            let batch = Arc::clone(&batch);
+            queue.push_back(Box::new(move || {
+                {
+                    let mut st = batch.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.cancelled {
+                        return;
+                    }
+                    st.started += 1;
+                }
+                let _guard = FinishGuard(&batch);
+                if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| work())) {
+                    let mut st = batch.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.panic_payload.is_none() {
+                        st.panic_payload = Some(payload);
+                    }
+                }
+            }));
+        }
+    }
+    shared.wake.notify_all();
+    let caller_res = panic::catch_unwind(AssertUnwindSafe(|| work()));
+    let mut st = batch.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.cancelled = true;
+    while st.finished < st.started {
+        st = batch.done.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+    let worker_panic = st.panic_payload.take();
+    drop(st);
+    if let Err(payload) = caller_res {
+        panic::resume_unwind(payload);
+    }
+    if let Some(payload) = worker_panic {
+        panic::resume_unwind(payload);
+    }
+}
+
+/// Czy pojedynczy plik `.jsonl` może dać choć jeden liczony rekord dla `config`.
+/// Filtrowanie na poziomie pliku (zamiast odcinania katalogów) gwarantuje zachowanie
+/// zagnieżdżonych katalogów śledzonych oraz `transcripts`, a jednocześnie omija parsowanie
+/// tysięcy nieśledzonych plików (np. `FeedRss`, katalog domowy, scratch).
+fn file_may_be_counted(path: &Path, config: Option<&Config>, prog_dirs: &HashSet<OsString>) -> bool {
+    let Some(config) = config else {
+        return true;
+    };
+    let path_str = path.to_string_lossy();
+    if path_str.contains("/.codex/") || path_str.contains("transcripts") {
+        return true;
+    }
+    let project = extract_project_name_with_dirs(path, prog_dirs);
+    if project.contains(WORKTREE_DIR_PREFIX) {
+        return true;
+    }
+    is_counted_source(config, &project)
+}
+
 /// Przechodzi drzewa sesji i woła `visit` dla każdego liczonego pliku JSONL.
-fn walk_jsonl_files(mut visit: impl FnMut(walkdir::DirEntry)) {
+fn walk_jsonl_files(config: Option<&Config>, mut visit: impl FnMut(walkdir::DirEntry)) {
     let Some(home) = dirs::home_dir() else {
         return;
     };
+    let prog_dirs = programowanie_dirs_snapshot();
 
     for search_dir in SEARCH_DIRS.iter().map(|dir| home.join(dir)) {
         if !search_dir.exists() {
@@ -316,13 +588,14 @@ fn walk_jsonl_files(mut visit: impl FnMut(walkdir::DirEntry)) {
         for entry in WalkDir::new(&search_dir)
             .follow_links(false)
             .into_iter()
-            // Pliki subagentów i tak odpadają niżej — nie schodzimy do ich
-            // katalogów (to ~40% wszystkich plików w drzewie).
-            .filter_entry(|e| !(e.file_type().is_dir() && e.file_name() == "subagents"))
+            .filter_entry(|e| !e.file_type().is_dir() || e.file_name() != "subagents")
             .filter_map(|e| e.ok())
         {
             // file_type() pochodzi z readdir — bez dodatkowego stat na wpis
-            if !entry.file_type().is_file() || !is_counted_jsonl(entry.path()) {
+            if !entry.file_type().is_file()
+                || !is_counted_jsonl(entry.path())
+                || !file_may_be_counted(entry.path(), config, &prog_dirs)
+            {
                 continue;
             }
 
@@ -340,82 +613,113 @@ fn is_counted_jsonl(path: &Path) -> bool {
 /// z walkdir). Zwraca te same pliki w tej samej kolejności: każdy wpis dostaje
 /// klucz z pozycji w readdir kolejnych katalogów, a sortowanie po kluczu
 /// odtwarza preorder WalkDir. Pliki bez metadanych pomija.
-pub(crate) fn scan_jsonl_files() -> Vec<(PathBuf, fs::Metadata)> {
+pub(crate) fn scan_jsonl_files_for_with_dirs(
+    config: Option<&Config>,
+    prog_dirs: Arc<HashSet<OsString>>,
+) -> Vec<(PathBuf, fs::Metadata)> {
     struct Queue {
         dirs: Vec<(PathBuf, Vec<u32>)>,
         active: usize,
+    }
+    struct ActiveGuard<'a>(&'a (Mutex<Queue>, Condvar));
+    impl Drop for ActiveGuard<'_> {
+        fn drop(&mut self) {
+            let mut q = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+            q.active -= 1;
+            drop(q);
+            self.0.1.notify_all();
+        }
     }
 
     let Some(home) = dirs::home_dir() else {
         return Vec::new();
     };
-    let queue = Mutex::new(Queue {
-        dirs: (0u32..)
-            .zip(SEARCH_DIRS)
-            .map(|(i, dir)| (home.join(dir), vec![i]))
-            .collect(),
-        active: 0,
-    });
-    let wake = Condvar::new();
-    let found = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let initial_dirs: Vec<(PathBuf, Vec<u32>)> = (0u32..)
+        .zip(SEARCH_DIRS)
+        .filter_map(|(i, dir)| {
+            let p = home.join(dir);
+            p.exists().then_some((p, vec![i]))
+        })
+        .collect();
+    if initial_dirs.is_empty() {
+        return Vec::new();
+    }
+    let queue = Arc::new((
+        Mutex::new(Queue {
+            dirs: initial_dirs,
+            active: 0,
+        }),
+        Condvar::new(),
+    ));
+    type FoundEntry = (Vec<u32>, PathBuf, fs::Metadata);
+    let found: Arc<Mutex<Vec<FoundEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let config_owned: Option<Arc<Config>> = config.cloned().map(Arc::new);
+    let workers = pool_size();
 
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let (dir, key) = {
-                        let mut queue = queue.lock().unwrap();
-                        loop {
-                            if let Some(task) = queue.dirs.pop() {
-                                queue.active += 1;
-                                break task;
-                            }
-                            if queue.active == 0 {
-                                wake.notify_all();
-                                return;
-                            }
-                            queue = wake.wait(queue).unwrap();
+    {
+        let queue = Arc::clone(&queue);
+        let found = Arc::clone(&found);
+        let config_owned = config_owned.clone();
+        let prog_dirs = Arc::clone(&prog_dirs);
+        run_parallel(workers, move || {
+            loop {
+                let (dir, key) = {
+                    let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(task) = q.dirs.pop() {
+                            q.active += 1;
+                            break task;
                         }
-                    };
+                        if q.active == 0 {
+                            queue.1.notify_all();
+                            return;
+                        }
+                        q = queue.1.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let _active_guard = ActiveGuard(&queue);
 
-                    let mut subdirs = Vec::new();
-                    let mut files = Vec::new();
-                    if let Ok(entries) = fs::read_dir(&dir) {
-                        for (i, entry) in (0u32..).zip(entries) {
-                            let Ok(entry) = entry else { continue };
-                            let Ok(file_type) = entry.file_type() else {
-                                continue;
-                            };
-                            let mut entry_key = key.clone();
-                            entry_key.push(i);
-                            if file_type.is_dir() {
-                                if entry.file_name() != "subagents" {
-                                    subdirs.push((entry.path(), entry_key));
-                                }
-                            } else if file_type.is_file() {
-                                let path = entry.path();
-                                if is_counted_jsonl(&path)
-                                    && let Ok(metadata) = entry.metadata()
-                                {
-                                    files.push((entry_key, path, metadata));
-                                }
+                let mut subdirs = Vec::new();
+                let mut files = Vec::new();
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    for (i, entry) in (0u32..).zip(entries) {
+                        let Ok(entry) = entry else { continue };
+                        let Ok(file_type) = entry.file_type() else {
+                            continue;
+                        };
+                        let mut entry_key = key.clone();
+                        entry_key.push(i);
+                        if file_type.is_dir() {
+                            if entry.file_name() != "subagents" {
+                                subdirs.push((entry.path(), entry_key));
+                            }
+                        } else if file_type.is_file() {
+                            let path = entry.path();
+                            if is_counted_jsonl(&path)
+                                && file_may_be_counted(&path, config_owned.as_deref(), &prog_dirs)
+                                && let Ok(metadata) = entry.metadata()
+                            {
+                                files.push((entry_key, path, metadata));
                             }
                         }
                     }
-
-                    found.lock().unwrap().extend(files);
-                    let mut queue = queue.lock().unwrap();
-                    queue.dirs.extend(subdirs);
-                    queue.active -= 1;
-                    drop(queue);
-                    wake.notify_all();
                 }
-            });
-        }
-    });
 
-    let mut found = found.into_inner().unwrap();
+                if !files.is_empty() {
+                    found.lock().unwrap_or_else(|e| e.into_inner()).extend(files);
+                }
+                if !subdirs.is_empty() {
+                    let mut q = queue.0.lock().unwrap_or_else(|e| e.into_inner());
+                    q.dirs.extend(subdirs);
+                }
+            }
+        });
+    }
+
+    let mut found = match Arc::try_unwrap(found) {
+        Ok(mutex) => mutex.into_inner().unwrap_or_else(|e| e.into_inner()),
+        Err(arc) => std::mem::take(&mut *arc.lock().unwrap_or_else(|e| e.into_inner())),
+    };
     found.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     found
         .into_iter()
@@ -426,6 +730,7 @@ pub(crate) fn scan_jsonl_files() -> Vec<(PathBuf, fs::Metadata)> {
 fn find_jsonl_files(
     min_date: Option<NaiveDate>,
     max_birth: Option<NaiveDate>,
+    config: Option<&Config>,
     debug: bool,
 ) -> Vec<PathBuf> {
     let mut files = Vec::new();
@@ -433,7 +738,7 @@ fn find_jsonl_files(
     let min_modified = min_date.map(local_midnight);
     let max_created = max_birth.map(|date| local_midnight(date + chrono::Duration::days(1)));
 
-    walk_jsonl_files(|entry| {
+    walk_jsonl_files(config, |entry| {
         if min_modified.is_some() || max_created.is_some() {
             let Ok(metadata) = entry.metadata() else {
                 return;
@@ -463,21 +768,32 @@ pub struct TodayData {
 }
 
 pub fn load_recent_overtime(days: i64, config: &Config, debug: bool) -> TodayData {
-    load_overtime_from_files(find_recent_jsonl_files(days, debug), None, config, debug)
+    let cutoff = Local::now().date_naive() - chrono::Duration::days(days);
+    load_overtime_from_files(
+        find_jsonl_files(Some(cutoff), None, Some(config), debug),
+        None,
+        config,
+        debug,
+    )
 }
 
 pub fn load_today_overtime(config: &Config, debug: bool) -> TodayData {
     let today = Local::now().date_naive();
-    let files = find_jsonl_files(Some(today), None, debug);
+    let files = find_jsonl_files(Some(today), None, Some(config), debug);
     load_overtime_from_files(files, Some(today), config, debug)
 }
 
 pub fn load_all_overtime(config: &Config, debug: bool) -> TodayData {
-    load_overtime_from_files(find_all_jsonl_files(debug), None, config, debug)
+    load_overtime_from_files(
+        find_jsonl_files(None, None, Some(config), debug),
+        None,
+        config,
+        debug,
+    )
 }
 
 pub fn load_sessions_for_date(date: NaiveDate, config: &Config, debug: bool) -> Vec<Session> {
-    let files = files_touching_date(date, debug);
+    let files = files_touching_date(date, Some(config), debug);
 
     let mut all_records = collect_timestamps_parallel(&files);
     all_records.retain(|r| is_counted_source(config, &r.project));
@@ -501,7 +817,7 @@ pub(crate) fn sessions_touching_date<R: Borrow<TimestampRecord>>(
         return Vec::new();
     }
 
-    records.sort_by_key(|r| r.borrow().timestamp);
+    records.sort_unstable_by_key(|r| r.borrow().timestamp);
 
     let sessions = build_sessions_from_records(&records, false);
 
@@ -527,10 +843,40 @@ pub(crate) struct TimestampRecord {
     // trzyma je w pamięci między żądaniami.
     pub(crate) project: Arc<str>,
     pub(crate) is_codex: bool,
+    /// Liczba rekordów złączonych dla tej samej sekundy i projektu (zwykle 1, w cache zredukowana).
+    pub(crate) count: u32,
 }
 
 fn load_overtime_from_files(
     files: Vec<PathBuf>,
+    date_filter: Option<NaiveDate>,
+    config: &Config,
+    debug: bool,
+) -> TodayData {
+    if debug {
+        eprintln!(
+            "[DEBUG] Processing {} JSONL files with GLOBAL gap detection",
+            files.len()
+        );
+    }
+
+    let mut all_records = collect_timestamps_parallel(&files);
+    if all_records.is_empty() {
+        return TodayData {
+            hours: HashMap::new(),
+            projects: HashMap::new(),
+        };
+    }
+
+    all_records.retain(|r| is_counted_source(config, &r.project));
+    crate::presence::retain_present(&mut all_records, config);
+    overtime_from_records(all_records, date_filter, config, debug)
+}
+
+/// Wspólny pipeline od odfiltrowanych rekordów (`is_counted_source` + `presence`)
+/// do `TodayData` — używany przez ścieżkę bezpośrednią oraz `jsonl_cache`.
+pub(crate) fn overtime_from_records<R: Borrow<TimestampRecord>>(
+    mut all_records: Vec<R>,
     date_filter: Option<NaiveDate>,
     config: &Config,
     debug: bool,
@@ -540,27 +886,17 @@ fn load_overtime_from_files(
         projects: HashMap::new(),
     };
 
-    if debug {
-        eprintln!(
-            "[DEBUG] Processing {} JSONL files with GLOBAL gap detection",
-            files.len()
-        );
-    }
-
-    let mut all_records = collect_timestamps_parallel(&files);
-
     if all_records.is_empty() {
         return result;
     }
 
-    all_records.retain(|r| is_counted_source(config, &r.project));
-    crate::presence::retain_present(&mut all_records, config);
-    all_records.sort_by_key(|r| r.timestamp);
+    all_records.sort_unstable_by_key(|r| r.borrow().timestamp);
 
     if debug {
+        let total_records: usize = all_records.iter().map(|r| r.borrow().count as usize).sum();
         eprintln!(
             "[DEBUG] Collected {} total records from all files (after source filtering)",
-            all_records.len()
+            total_records
         );
     }
 
@@ -673,58 +1009,106 @@ fn load_overtime_from_files(
     result
 }
 
-/// Parsuje pliki równolegle; wynik w kolejności `files`. Wątki biorą kolejne
+/// Parsuje pliki równolegle; wynik w kolejności `files`. Wątki z puli biorą kolejne
 /// pliki z kolejki, więc jeden wielki plik nie blokuje reszty porcji.
 fn collect_timestamps_parallel(files: &[PathBuf]) -> Vec<TimestampRecord> {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(files.len().max(1));
-    let next = AtomicUsize::new(0);
-    let mut parsed: Vec<(usize, Vec<TimestampRecord>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(path) = files.get(index) else {
-                            break;
-                        };
-                        done.push((index, collect_timestamps_from_file(path)));
-                    }
-                    done
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().unwrap_or_default())
-            .collect()
-    });
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let files_arc: Arc<Vec<PathBuf>> = Arc::new(files.to_vec());
+    let threads = pool_size().min(files.len());
+    let next = Arc::new(AtomicUsize::new(0));
+    type ParsedChunk = (usize, Vec<TimestampRecord>);
+    let results: Arc<Mutex<Vec<ParsedChunk>>> =
+        Arc::new(Mutex::new(Vec::with_capacity(files.len())));
+
+    {
+        let files_arc = Arc::clone(&files_arc);
+        let next = Arc::clone(&next);
+        let results = Arc::clone(&results);
+        let prog_dirs = programowanie_dirs_snapshot();
+        run_parallel(threads, move || {
+            let mut local = Vec::new();
+            let mut line_buf = Vec::with_capacity(64 * 1024);
+            loop {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(path) = files_arc.get(index) else {
+                    break;
+                };
+                local.push((
+                    index,
+                    collect_timestamps_from_file_with_buf(path, &mut line_buf, &prog_dirs),
+                ));
+            }
+            if !local.is_empty() {
+                results.lock().unwrap_or_else(|e| e.into_inner()).extend(local);
+            }
+        });
+    }
+
+    let mut parsed = match Arc::try_unwrap(results) {
+        Ok(m) => m.into_inner().unwrap_or_else(|e| e.into_inner()),
+        Err(arc) => std::mem::take(&mut *arc.lock().unwrap_or_else(|e| e.into_inner())),
+    };
     parsed.sort_unstable_by_key(|(index, _)| *index);
     parsed.into_iter().flat_map(|(_, records)| records).collect()
 }
 
-pub(crate) fn collect_timestamps_from_file(path: &Path) -> Vec<TimestampRecord> {
+pub(crate) fn collect_timestamps_from_file_with_dirs(
+    path: &Path,
+    prog_dirs: &Arc<HashSet<OsString>>,
+) -> Vec<TimestampRecord> {
+    let mut line_buf = Vec::with_capacity(64 * 1024);
+    collect_timestamps_from_file_with_buf(path, &mut line_buf, prog_dirs)
+}
+
+fn collect_timestamps_from_file_with_buf(
+    path: &Path,
+    line: &mut Vec<u8>,
+    prog_dirs: &Arc<HashSet<OsString>>,
+) -> Vec<TimestampRecord> {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(_) => return Vec::new(),
     };
-    let mut parser = FileParser::new(path);
-    let records: Vec<_> = BufReader::new(file)
-        .lines()
-        .flatten()
-        .filter_map(|line| parser.parse_line(&line))
-        .collect();
+    let mut parser = FileParser::new_with_dirs(path, Arc::clone(prog_dirs));
+    let mut reader = BufReader::with_capacity(128 * 1024, file);
+    let mut records: Vec<TimestampRecord> = Vec::new();
 
-    if parser.is_t3_metadata_session {
-        Vec::new()
-    } else {
-        records
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(line)
+            && let Some(rec) = parser.parse_line(text)
+        {
+            if let Some(last) = records.last_mut()
+                && last.timestamp == rec.timestamp
+                && last.is_codex == rec.is_codex
+                && Arc::ptr_eq(&last.project, &rec.project)
+            {
+                last.count = last.count.saturating_add(rec.count);
+            } else {
+                records.push(rec);
+            }
+        }
+        if parser.is_t3_metadata_session {
+            return Vec::new();
+        }
     }
+
+    records
 }
 
 /// Stan parsowania jednego pliku JSONL między liniami. Pliki sesji są tylko
@@ -735,69 +1119,111 @@ pub(crate) struct FileParser {
     pub(crate) default_project: Arc<str>,
     pub(crate) is_transcript: bool,
     pub(crate) is_codex: bool,
+    pub(crate) is_named_worktree: bool,
     /// Projekt z ostatniego `cwd` (Codex i nazwane worktree t3).
     pub(crate) cwd_project: Option<Arc<str>>,
+    /// Ostatni widziany string `cwd` — związany ze spójną migawką `prog_dirs`.
+    last_cwd: Option<String>,
+    /// Migawka katalogów w `~/Programowanie` wspólna z `projects_key`.
+    prog_dirs: Arc<HashSet<OsString>>,
     pub(crate) first_user_seen: bool,
     /// Pierwszy prompt to generator tytułu/gałęzi t3 — cały plik się nie liczy.
     pub(crate) is_t3_metadata_session: bool,
 }
 
 impl FileParser {
+    #[cfg(test)]
     pub(crate) fn new(path: &Path) -> Self {
-        let default_project: Arc<str> = extract_project_name(path).into();
+        Self::new_with_dirs(path, programowanie_dirs_snapshot())
+    }
+
+    pub(crate) fn new_with_dirs(path: &Path, prog_dirs: Arc<HashSet<OsString>>) -> Self {
+        let default_project: Arc<str> = extract_project_name_with_dirs(path, &prog_dirs).into();
+        let is_named_worktree = default_project.contains(WORKTREE_DIR_PREFIX);
         FileParser {
             is_transcript: &*default_project == "transcripts",
             is_codex: path.to_string_lossy().contains("/.codex/"),
+            is_named_worktree,
             default_project,
             cwd_project: None,
+            last_cwd: None,
+            prog_dirs,
             first_user_seen: false,
             is_t3_metadata_session: false,
         }
     }
 
-    /// Katalog worktree t3 bez `-t3code-` (nazwane worktree, od 2026-10) nie
-    /// daje projektu z nazwy — bierzemy go z `cwd` wpisów.
-    fn is_named_t3_worktree(&self) -> bool {
-        self.default_project.contains(WORKTREE_DIR_PREFIX)
+    pub(crate) fn from_persisted(
+        default_project: Arc<str>,
+        is_transcript: bool,
+        is_codex: bool,
+        cwd_project: Option<Arc<str>>,
+        first_user_seen: bool,
+        is_t3_metadata_session: bool,
+        prog_dirs: Arc<HashSet<OsString>>,
+    ) -> Self {
+        let is_named_worktree = default_project.contains(WORKTREE_DIR_PREFIX);
+        FileParser {
+            default_project,
+            is_transcript,
+            is_codex,
+            is_named_worktree,
+            cwd_project,
+            last_cwd: None,
+            prog_dirs,
+            first_user_seen,
+            is_t3_metadata_session,
+        }
+    }
+
+    fn update_cwd(&mut self, cwd: &str) {
+        if self.last_cwd.as_deref() == Some(cwd) {
+            return;
+        }
+        self.last_cwd = Some(cwd.to_owned());
+        let next = extract_project_from_path_with_dirs(cwd, &self.prog_dirs);
+        match (&self.cwd_project, next) {
+            (Some(existing), Some(ref name)) if existing.as_ref() == name.as_str() => {}
+            (_, new_opt) => self.cwd_project = new_opt.map(Arc::from),
+        }
     }
 
     pub(crate) fn parse_line(&mut self, line: &str) -> Option<TimestampRecord> {
+        if self.is_t3_metadata_session {
+            return None;
+        }
         let entry = serde_json::from_str::<JsonlEntry>(line).ok()?;
         let cwd = if self.is_codex {
-            entry.payload.as_ref().and_then(|payload| payload.cwd.as_deref())
-        } else if self.is_named_t3_worktree() {
-            entry.cwd.as_deref()
+            entry
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.cwd.as_ref().map(BorrowedStr::as_str))
+        } else if self.is_named_worktree {
+            entry.cwd.as_ref().map(BorrowedStr::as_str)
         } else {
             None
         };
         if let Some(cwd) = cwd {
-            self.cwd_project = extract_project_from_path(cwd).map(Arc::from);
+            self.update_cwd(cwd);
         }
-        let entry_type = entry.entry_type.as_deref().unwrap_or("");
+        let entry_type = entry.entry_type.as_ref().map_or("", BorrowedStr::as_str);
         if !self.is_codex && entry_type == "user" && !self.first_user_seen {
             self.first_user_seen = true;
             self.is_t3_metadata_session = is_t3_metadata_prompt(line);
         }
-        match entry_type {
-            "system"
-            | "file-history-snapshot"
-            | "queue-operation"
-            | "custom-title"
-            | "agent-name"
-            | "last-prompt"
-            | "pr-link" => return None,
-            _ => {}
+        if is_ignored_entry_type(entry_type) {
+            return None;
         }
 
-        let timestamp = parse_timestamp(entry.timestamp.as_deref()?)?;
+        let timestamp = parse_timestamp(entry.timestamp.as_ref()?.as_str())?;
         let project = if self.is_codex {
             self.cwd_project.clone()?
-        } else if self.is_named_t3_worktree() {
+        } else if self.is_named_worktree {
             self.cwd_project
                 .clone()
                 .unwrap_or_else(|| self.default_project.clone())
         } else if self.is_transcript {
-            extract_project_from_tool_input(&entry)
+            extract_project_from_tool_input(&entry, &self.prog_dirs)
                 .map(Arc::from)
                 .unwrap_or_else(|| self.default_project.clone())
         } else {
@@ -808,8 +1234,23 @@ impl FileParser {
             timestamp,
             project,
             is_codex: self.is_codex,
+            count: 1,
         })
     }
+}
+
+#[inline]
+fn is_ignored_entry_type(entry_type: &str) -> bool {
+    matches!(
+        entry_type,
+        "system"
+            | "file-history-snapshot"
+            | "queue-operation"
+            | "custom-title"
+            | "agent-name"
+            | "last-prompt"
+            | "pr-link"
+    )
 }
 
 fn is_t3_metadata_prompt(line: &str) -> bool {
@@ -855,35 +1296,78 @@ fn extract_worktree_project_from_filepath(file_path: &str) -> Option<&str> {
     after.split('/').next().filter(|s| !s.is_empty())
 }
 
-fn worktree_project_exists_in_programowanie(project: &str) -> bool {
-    let Some(home) = dirs::home_dir() else {
-        return false;
-    };
-    let prog_dir = home.join(PROGRAMOWANIE_DIR);
-    if prog_dir.join(project).is_dir() {
-        return true;
-    }
-    let with_underscore = project.replace('-', "_");
-    prog_dir.join(with_underscore).is_dir()
+/// Zwraca migawkę podkatalogów `~/Programowanie` oraz ich odcisk (`projects_key`) z jednego `read_dir`.
+/// Dzięki temu `projects_key` i przypisanie projektów w parserze zawsze korzystają z tej samej migawki.
+pub(crate) fn programowanie_snapshot_and_key(
+    cache_path: Option<&Path>,
+) -> (Arc<HashSet<OsString>>, u64) {
+    let home = dirs::home_dir();
+    let mut entries: Vec<(OsString, bool)> = home
+        .as_ref()
+        .and_then(|home| fs::read_dir(home.join(PROGRAMOWANIE_DIR)).ok())
+        .map(|rd| {
+            rd.flatten()
+                .map(|entry| (entry.file_name(), entry.path().is_dir()))
+                .collect()
+        })
+        .unwrap_or_default();
+    entries.sort();
+    let mut hasher = DefaultHasher::new();
+    home.hash(&mut hasher);
+    cache_path.hash(&mut hasher);
+    entries.hash(&mut hasher);
+    let key = hasher.finish();
+    let dirs: HashSet<OsString> = entries
+        .into_iter()
+        .filter_map(|(name, is_dir)| is_dir.then_some(name))
+        .collect();
+    (Arc::new(dirs), key)
 }
 
-fn extract_project_from_tool_input(entry: &JsonlEntry) -> Option<String> {
+pub(crate) fn programowanie_dirs_snapshot() -> Arc<HashSet<OsString>> {
+    programowanie_snapshot_and_key(None).0
+}
+
+fn worktree_project_in_dirs(project: &str, dirs: &HashSet<OsString>) -> bool {
+    if dirs.contains(std::ffi::OsStr::new(project)) {
+        return true;
+    }
+    if project.contains('-') {
+        let with_underscore = project.replace('-', "_");
+        return dirs.contains(std::ffi::OsStr::new(&with_underscore));
+    }
+    false
+}
+
+fn extract_project_from_tool_input(
+    entry: &JsonlEntry<'_>,
+    prog_dirs: &HashSet<OsString>,
+) -> Option<String> {
     let tool_input = entry.tool_input.as_ref()?;
 
     let file_path = tool_input
         .file_path
         .as_ref()
         .or(tool_input.path.as_ref())
-        .or(tool_input.workdir.as_ref())?;
+        .or(tool_input.workdir.as_ref())?
+        .as_str();
 
-    extract_project_from_path(file_path)
+    extract_project_from_path_with_dirs(file_path, prog_dirs)
 }
 
+#[cfg(test)]
 fn extract_project_from_path(file_path: &str) -> Option<String> {
+    extract_project_from_path_with_dirs(file_path, &programowanie_dirs_snapshot())
+}
+
+fn extract_project_from_path_with_dirs(
+    file_path: &str,
+    prog_dirs: &HashSet<OsString>,
+) -> Option<String> {
     let project_name = if let Some((_, after)) = file_path.split_once("/Programowanie/") {
         after.split('/').next().filter(|s| !s.is_empty())?
     } else if let Some(name) = extract_worktree_project_from_filepath(file_path) {
-        if !worktree_project_exists_in_programowanie(name) {
+        if !worktree_project_in_dirs(name, prog_dirs) {
             return None;
         }
         name
@@ -910,7 +1394,7 @@ fn build_sessions_from_records<R: Borrow<TimestampRecord>>(
     let mut session_end = first.timestamp;
     // Klucze pożyczone z rekordów: String powstaje raz na sesję, nie na rekord.
     let mut session_projects: HashMap<&str, usize> = HashMap::new();
-    session_projects.insert(&*first.project, 1);
+    session_projects.insert(&*first.project, first.count as usize);
     let mut session_has_claude = !first.is_codex;
     let mut session_has_codex = first.is_codex;
     let mut session_count = 0;
@@ -948,7 +1432,7 @@ fn build_sessions_from_records<R: Borrow<TimestampRecord>>(
         session_end = record.timestamp;
         session_has_claude |= !record.is_codex;
         session_has_codex |= record.is_codex;
-        *session_projects.entry(&*record.project).or_insert(0) += 1;
+        *session_projects.entry(&*record.project).or_insert(0) += record.count as usize;
     }
 
     let duration = (session_end - session_start).num_seconds();
@@ -990,13 +1474,62 @@ fn owned_counts(counts: &HashMap<&str, usize>) -> HashMap<String, usize> {
         .collect()
 }
 
-pub(crate) fn parse_timestamp(ts: &str) -> Option<NaiveDateTime> {
-    let cleaned = ts.trim_end_matches('Z').replace('T', " ");
-    let without_ms = cleaned.split('.').next()?;
-    NaiveDateTime::parse_from_str(without_ms, "%Y-%m-%d %H:%M:%S").ok()
+#[inline]
+fn parse_u32_2(b: &[u8]) -> Option<u32> {
+    let d0 = b[0].wrapping_sub(b'0');
+    let d1 = b[1].wrapping_sub(b'0');
+    if d0 < 10 && d1 < 10 {
+        Some((d0 as u32) * 10 + (d1 as u32))
+    } else {
+        None
+    }
 }
 
+#[inline]
+fn parse_i32_4(b: &[u8]) -> Option<i32> {
+    let hi = parse_u32_2(&b[0..2])?;
+    let lo = parse_u32_2(&b[2..4])?;
+    Some((hi * 100 + lo) as i32)
+}
+
+#[inline]
+fn parse_timestamp_fast(b: &[u8]) -> Option<NaiveDateTime> {
+    if b.len() != 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year = parse_i32_4(&b[0..4])?;
+    let month = parse_u32_2(&b[5..7])?;
+    let day = parse_u32_2(&b[8..10])?;
+    let hour = parse_u32_2(&b[11..13])?;
+    let min = parse_u32_2(&b[14..16])?;
+    let sec = parse_u32_2(&b[17..19])?;
+    NaiveDate::from_ymd_opt(year, month, day)?.and_hms_opt(hour, min, sec)
+}
+
+pub(crate) fn parse_timestamp(ts: &str) -> Option<NaiveDateTime> {
+    let trimmed = ts.trim_end_matches('Z');
+    let without_ms = trimmed.split('.').next()?;
+    // Szybka bezalokacyjna ścieżka dla standardowego ISO-8601; nietypowe warianty
+    // (np. sekunda przestępna `:60`, spacja przed cyfrą) wpadają w fallback Chrono.
+    if let Some(dt) = parse_timestamp_fast(without_ms.as_bytes()) {
+        return Some(dt);
+    }
+    let cleaned = without_ms.replace('T', " ");
+    NaiveDateTime::parse_from_str(&cleaned, "%Y-%m-%d %H:%M:%S").ok()
+}
+
+#[cfg(test)]
 fn extract_project_name(path: &Path) -> String {
+    extract_project_name_with_dirs(path, &programowanie_dirs_snapshot())
+}
+
+fn extract_project_name_with_dirs(path: &Path, prog_dirs: &HashSet<OsString>) -> String {
     let path_str = path.to_string_lossy();
 
     if path_str.contains("transcripts") {
@@ -1011,7 +1544,7 @@ fn extract_project_name(path: &Path) -> String {
 
         if !parent_name.is_empty() && parent_name != "projects" {
             if let Some(project) = extract_worktree_project_name(&parent_name) {
-                if worktree_project_exists_in_programowanie(project) {
+                if worktree_project_in_dirs(project, prog_dirs) {
                     let normalized = project.replace('_', "-");
                     return format!("-home-jarek-Programowanie-{}", normalized);
                 }
@@ -1032,6 +1565,7 @@ mod tests {
             timestamp: NaiveDateTime::parse_from_str(timestamp, "%Y-%m-%d %H:%M:%S").unwrap(),
             project: project.into(),
             is_codex: false,
+            count: 1,
         }
     }
 
@@ -1235,5 +1769,103 @@ mod tests {
             extract_worktree_project_from_filepath("/home/jarek/.t3/worktrees//file.rs"),
             None
         );
+    }
+
+    #[test]
+    fn parser_rejects_malformed_lines_and_handles_escaped_codex_cwd() {
+        let path = Path::new("/home/jarek/.claude/projects/-home-jarek-Programowanie-farmaster2/s.jsonl");
+        for invalid in [
+            r#"{"type":"assistant","timestamp":"2026-12-05T10:15:30Z","x":01}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-05T10:15:30Z","sessionId":123}"#,
+            r#"{"type":"assistant","timestamp":"2026-12-05T10:18:00Z","message":{"content":"unfinished"#,
+            r#"{"type":"assistant","timestamp":"2026-12-05T10:19:00Z"} garbage"#,
+            r#"{"type":"system","type":"assistant","timestamp":"2026-12-05T10:20:00Z"}"#,
+        ] {
+            let mut p = FileParser::new(path);
+            assert!(p.parse_line(invalid).is_none(), "expected None for {invalid}");
+        }
+
+        // BorrowedStr borrows unescaped strings without allocating and unescapes into Owned
+        let plain: JsonlEntry<'_> = serde_json::from_str(
+            r#"{"timestamp":"2026-12-05T09:00:00Z","type":"assistant","cwd":"/home/jarek/Programowanie/demo"}"#,
+        )
+        .unwrap();
+        assert!(matches!(plain.timestamp.unwrap().0, Cow::Borrowed(_)));
+        assert!(matches!(plain.entry_type.unwrap().0, Cow::Borrowed(_)));
+        assert!(matches!(plain.cwd.unwrap().0, Cow::Borrowed(_)));
+
+        // Codex payload.cwd with unicode-escaped key name (`\u0063wd`)
+        let codex_path = Path::new("/home/jarek/.codex/sessions/2026/12/05/rollout.jsonl");
+        let mut p = FileParser::new(codex_path);
+        let rec = p
+            .parse_line(r#"{"timestamp":"2026-12-05T09:00:00.100Z","type":"session_meta","payload":{"\u0063wd":"/home/jarek/Programowanie/farmaster2"}}"#)
+            .expect("escaped cwd key should parse");
+        assert_eq!(rec.project.as_ref(), "-home-jarek-Programowanie-farmaster2");
+
+        // File-level filter keeps nested tracked directories & transcripts while skipping untracked files
+        let cfg = Config::default();
+        let empty_dirs = HashSet::new();
+        assert!(file_may_be_counted(
+            Path::new("/home/jarek/.claude/projects/import/-home-jarek-Programowanie-demo/s.jsonl"),
+            Some(&cfg),
+            &empty_dirs
+        ));
+        assert!(file_may_be_counted(
+            Path::new("/home/jarek/.claude/projects/other/transcripts/s.jsonl"),
+            Some(&cfg),
+            &empty_dirs
+        ));
+        assert!(!file_may_be_counted(
+            Path::new("/home/jarek/.claude/projects/-home-jarek-FeedRss/s.jsonl"),
+            Some(&cfg),
+            &empty_dirs
+        ));
+    }
+
+    #[test]
+    fn weighted_records_produce_identical_sessions_and_project_counts() {
+        let a = "-home-jarek-Programowanie-alpha";
+        let b = "-home-jarek-Programowanie-beta";
+        let expanded = vec![
+            record("2026-12-05 10:00:00", a),
+            record("2026-12-05 10:00:00", a),
+            record("2026-12-05 10:00:00", a),
+            record("2026-12-05 10:10:00", b),
+            record("2026-12-05 10:10:00", b),
+            record("2026-12-05 10:20:00", a),
+        ];
+        let collapsed = vec![
+            TimestampRecord { count: 3, ..record("2026-12-05 10:00:00", a) },
+            TimestampRecord { count: 2, ..record("2026-12-05 10:10:00", b) },
+            TimestampRecord { count: 1, ..record("2026-12-05 10:20:00", a) },
+        ];
+        let s1 = build_sessions_from_records(&expanded, false);
+        let s2 = build_sessions_from_records(&collapsed, false);
+        assert_eq!(s1.len(), s2.len());
+        assert_eq!(s1[0].start_time, s2[0].start_time);
+        assert_eq!(s1[0].end_time, s2[0].end_time);
+        assert_eq!(s1[0].duration_seconds, s2[0].duration_seconds);
+        assert_eq!(s1[0].project_counts, s2[0].project_counts);
+        assert_eq!(s1[0].project, s2[0].project);
+    }
+
+    #[test]
+    fn parse_timestamp_handles_iso_and_edge_variants() {
+        assert_eq!(
+            parse_timestamp("2026-12-05T06:58:16.999Z").unwrap().to_string(),
+            "2026-12-05 06:58:16"
+        );
+        assert_eq!(
+            parse_timestamp("2026-12-05 06:58:16").unwrap().to_string(),
+            "2026-12-05 06:58:16"
+        );
+        // Leap second & space-padded digit fall through to Chrono
+        assert!(parse_timestamp("2016-12-31T23:59:60Z").is_some());
+        assert_eq!(
+            parse_timestamp("2026-12-05T06:58: 5").unwrap().to_string(),
+            "2026-12-05 06:58:05"
+        );
+        assert!(parse_timestamp("2026-12-05T06:58:16+01:00").is_none());
+        assert!(parse_timestamp("not-a-date").is_none());
     }
 }

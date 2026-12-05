@@ -2,7 +2,9 @@ use chrono::{Datelike, Local};
 use clap::Parser;
 use std::collections::HashMap;
 
-use after15::{archive, config, jsonl, overtime, pdf, report, schedule, telegram, tui, web};
+use after15::{
+    archive, config, jsonl, jsonl_cache, overtime, pdf, report, schedule, telegram, tui, web,
+};
 
 use report::format_hm;
 
@@ -159,11 +161,15 @@ fn main() {
 
     if cli.rebuild {
         let _lock = archive::lock_archive();
+        jsonl_cache::clear(true);
         match after15::rebuild_archive(&config, cli.debug, None) {
-            Ok(stats) => println!(
-                "Przebudowano archiwum: {} dni z JSONL, {} dni łącznie (manual_override zachowane)",
-                stats.updated, stats.total_days
-            ),
+            Ok(stats) => {
+                jsonl_cache::save_if_dirty();
+                println!(
+                    "Przebudowano archiwum: {} dni z JSONL, {} dni łącznie (manual_override zachowane)",
+                    stats.updated, stats.total_days
+                );
+            }
             Err(e) => {
                 eprintln!("[BŁĄD] Nie udało się przebudować archiwum: {}", e);
                 std::process::exit(1);
@@ -178,16 +184,21 @@ fn main() {
     }
 
     if cli.statusline {
-        let mut summary = jsonl::load_daily_summary_full(&config, false);
+        let mut archive_file = archive::load_summary();
+        let mut summary = jsonl::daily_summary_data_from_file(&archive_file, &config, false);
         let today = Local::now().date_naive();
+        let mut archived_this_run = false;
 
         if let Some(_daily_lock) = archive::lock_daily_automation() {
             if archive::needs_daily_archive() {
-                let recent_data = jsonl::load_recent_overtime(1, &config, false);
+                let index = jsonl_cache::index_for(&config, std::time::Duration::ZERO);
+                let cutoff = today - chrono::Duration::days(1);
+                let recent_data =
+                    jsonl_cache::load_overtime_cached(&index, Some(cutoff), None, &config, false);
                 merge_recent_overtime(
                     &mut summary,
                     recent_data,
-                    &archive::load_summary(),
+                    &archive_file,
                     today,
                     false,
                     1,
@@ -195,17 +206,26 @@ fn main() {
                 archive::archive_overtime(&summary.hours, &summary.projects, &config, false);
                 telegram::auto_daily_backup(&config);
                 archive::mark_daily_archive_done();
+                archived_this_run = true;
             }
         }
 
+        if archived_this_run {
+            // Po dobowej archiwizacji (i ewentualnej równoległej korekcie w web/TUI)
+            // odświeżamy archiwum, żeby decyzja o `manual_override` i sumy były bieżące.
+            archive_file = archive::load_summary();
+            summary = jsonl::daily_summary_data_from_file(&archive_file, &config, false);
+        }
+
         // A manual edit of today wins over the live JSONL value, as in the web panel.
-        let today_manual = archive::load_summary_checked().is_ok_and(|file| {
-            file.days
-                .get(&today.to_string())
-                .is_some_and(|day| day.manual_override)
-        });
+        let today_manual = archive_file
+            .days
+            .get(&today.to_string())
+            .is_some_and(|day| day.manual_override);
         if !today_manual {
-            let today_data = jsonl::load_today_overtime(&config, false);
+            let index = jsonl_cache::index_for(&config, std::time::Duration::ZERO);
+            let today_data =
+                jsonl_cache::load_overtime_cached(&index, Some(today), Some(today), &config, false);
             for (date, hours) in today_data.hours {
                 if date == today {
                     summary.hours.insert(date, hours);
@@ -213,6 +233,7 @@ fn main() {
             }
         }
 
+        jsonl_cache::save_if_dirty_above(1 << 20);
         print_statusline(&summary.hours, &config);
         return;
     }
@@ -223,6 +244,7 @@ fn main() {
         match chrono::NaiveDate::parse_from_str(explain_date_str, "%Y-%m-%d") {
             Ok(explain_date) => {
                 print_explain(explain_date, cli.debug);
+                jsonl_cache::save_if_dirty();
                 return;
             }
             Err(_) => {
@@ -235,15 +257,23 @@ fn main() {
         }
     }
 
-    let mut summary = jsonl::load_daily_summary_full(&config, cli.debug);
+    let archive_file = archive::load_summary();
+    let mut summary = jsonl::daily_summary_data_from_file(&archive_file, &config, cli.debug);
 
     let today = Local::now().date_naive();
-    let recent_data = jsonl::load_recent_overtime(1, &config, cli.debug);
+    let index = jsonl_cache::index_for(&config, std::time::Duration::ZERO);
+    let recent_data = jsonl_cache::load_overtime_cached(
+        &index,
+        Some(today - chrono::Duration::days(1)),
+        None,
+        &config,
+        cli.debug,
+    );
 
     merge_recent_overtime(
         &mut summary,
         recent_data,
-        &archive::load_summary(),
+        &archive_file,
         today,
         true,
         1,
@@ -252,6 +282,7 @@ fn main() {
     let daily_projects = summary.projects;
 
     archive::archive_overtime(&daily_hours, &daily_projects, &config, cli.debug);
+    jsonl_cache::save_if_dirty();
 
     if cli.project_totals {
         print_project_totals(&daily_projects, &config, cli.full);
@@ -497,7 +528,13 @@ fn print_explain(date: chrono::NaiveDate, debug: bool) {
     println!();
 
     let exclusions = archive::session_exclusions();
-    let sessions: Vec<_> = jsonl::load_sessions_for_date(date, &cfg, debug)
+    let raw_sessions = if debug {
+        jsonl::load_sessions_for_date(date, &cfg, true)
+    } else {
+        let index = jsonl_cache::index_for(&cfg, std::time::Duration::ZERO);
+        jsonl_cache::sessions_for_date(&index, date, &cfg)
+    };
+    let sessions: Vec<_> = raw_sessions
         .iter()
         .flat_map(|session| overtime::exclude_session_ranges(session, &exclusions))
         .collect();
