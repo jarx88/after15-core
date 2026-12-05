@@ -753,7 +753,9 @@ const JSONL_INDEX_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(
 
 fn cached_compute_day(date: NaiveDate, config: &config::Config) -> ComputedDay {
     let index = jsonl_cache::index(JSONL_INDEX_MAX_AGE);
-    let fingerprint = index.fingerprint(date);
+    // Nowy prompt w innym projekcie też poszerza okna obecności tego dnia.
+    let fingerprint = index.fingerprint(date)
+        ^ crate::presence::current().map_or(0, |presence| presence.prompt_count() as u64);
     if let Some((cached_fp, cached)) = DAY_CACHE.lock().unwrap().get(&date) {
         if *cached_fp == fingerprint {
             return cached.clone();

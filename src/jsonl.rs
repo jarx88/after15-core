@@ -481,6 +481,7 @@ pub fn load_sessions_for_date(date: NaiveDate, config: &Config, debug: bool) -> 
 
     let mut all_records = collect_timestamps_parallel(&files);
     all_records.retain(|r| is_counted_source(config, &r.project));
+    crate::presence::retain_present(&mut all_records, config);
     sessions_touching_date(date, all_records)
 }
 
@@ -553,6 +554,7 @@ fn load_overtime_from_files(
     }
 
     all_records.retain(|r| is_counted_source(config, &r.project));
+    crate::presence::retain_present(&mut all_records, config);
     all_records.sort_by_key(|r| r.timestamp);
 
     if debug {
@@ -988,7 +990,7 @@ fn owned_counts(counts: &HashMap<&str, usize>) -> HashMap<String, usize> {
         .collect()
 }
 
-fn parse_timestamp(ts: &str) -> Option<NaiveDateTime> {
+pub(crate) fn parse_timestamp(ts: &str) -> Option<NaiveDateTime> {
     let cleaned = ts.trim_end_matches('Z').replace('T', " ");
     let without_ms = cleaned.split('.').next()?;
     NaiveDateTime::parse_from_str(without_ms, "%Y-%m-%d %H:%M:%S").ok()

@@ -174,6 +174,9 @@ pub struct Config {
     pub work_window_overrides: Vec<WorkWindowOverride>,
     #[serde(default)]
     pub shift_overrides: Vec<ShiftOverride>,
+    /// Od tej daty liczą się tylko minuty wokół promptów wpisanych w T3 (`presence.rs`).
+    #[serde(default, deserialize_with = "deserialize_opt_date")]
+    pub presence_from: Option<NaiveDate>,
 }
 
 impl Config {

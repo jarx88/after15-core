@@ -80,7 +80,7 @@ pub fn lock_archive() -> Option<File> {
     Some(file)
 }
 
-fn data_file(name: &str) -> Option<PathBuf> {
+pub(crate) fn data_file(name: &str) -> Option<PathBuf> {
     dirs::data_dir()
         .or_else(|| dirs::home_dir().map(|p| p.join(".local/share")))
         .map(|p| p.join("claude-overtime").join(name))

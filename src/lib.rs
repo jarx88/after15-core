@@ -4,6 +4,7 @@ pub mod jsonl;
 pub mod jsonl_cache;
 pub mod overtime;
 pub mod pdf;
+pub mod presence;
 pub mod report;
 pub mod schedule;
 pub mod telegram;

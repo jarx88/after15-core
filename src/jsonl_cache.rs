@@ -398,6 +398,7 @@ pub fn sessions_for_date(index: &JsonlIndex, date: NaiveDate, config: &Config) -
         }
     }
     maybe_save(&store);
+    crate::presence::retain_present(&mut records, config);
     jsonl::sessions_touching_date(date, records)
 }
 
