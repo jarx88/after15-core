@@ -18,29 +18,38 @@ use std::collections::HashMap;
 #[derive(Debug, Serialize)]
 pub struct RebuildStats {
     pub updated: usize,
+    pub changed: usize,
+    pub saved: bool,
     pub total_days: usize,
 }
 
-/// `recent_days = Some(n)` przelicza tylko ostatnie n dni (parsuje kilkaset
-/// plików zamiast całych ~5 GB archiwum JSONL); `None` = pełne przeliczenie.
+/// `recent_days = Some(n)` przelicza tylko ostatnie n dni (przez przyrostowy cache
+/// JSONL — czyta jedynie dopisane bajty); `None` = pełne przeliczenie bez wczytywania
+/// starego zapisu cache z dysku.
 pub fn rebuild_archive(
     config: &config::Config,
     debug: bool,
     recent_days: Option<i64>,
 ) -> Result<RebuildStats, String> {
-    let cutoff = recent_days.map(|d| chrono::Local::now().date_naive() - chrono::Duration::days(d));
-    let fresh = match recent_days {
-        Some(days) => jsonl::load_recent_overtime(days, config, debug),
-        None => jsonl::load_all_overtime(config, debug),
+    let today = chrono::Utc::now()
+        .with_timezone(&chrono_tz::Europe::Warsaw)
+        .date_naive();
+    let cutoff = recent_days.map(|d| today - chrono::Duration::days(d));
+    let _ = presence::current_with_max_age(std::time::Duration::ZERO);
+    let index = jsonl_cache::index_for(config, std::time::Duration::ZERO);
+    let fresh = if recent_days.is_some() {
+        jsonl_cache::load_overtime_cached(&index, cutoff, None, config, debug)
+    } else {
+        jsonl_cache::load_overtime_fresh(&index, None, None, config, debug)
     };
+    let archive_existed = archive::summary_file_exists();
     let mut summary = archive::load_summary_checked()?;
-
-    if !summary.days.is_empty() {
-        archive::force_backup()?;
-    }
-    summary.version = 2;
+    let had_existing_days = !summary.days.is_empty();
+    let version_changed = summary.version != 2;
+    let months_before = summary.months.clone();
 
     let mut updated = 0;
+    let mut changed = 0;
     for (date, hours) in &fresh.hours {
         // Dni sprzed cutoffu mają w oknie tylko część plików — nie nadpisujemy
         // ich niepełną wartością.
@@ -64,14 +73,29 @@ pub fn rebuild_archive(
             .get(&key)
             .map(|day| day.excluded_sessions.clone())
             .unwrap_or_default();
+        if summary.days.get(&key) != Some(&entry) {
+            changed += 1;
+        }
         summary.days.insert(key, entry);
         updated += 1;
     }
 
+    summary.version = 2;
     archive::recalc_months(&mut summary);
-    archive::save_summary(&summary)?;
+    archive::validate_summary(&summary)?;
+
+    let should_save =
+        !archive_existed || changed > 0 || version_changed || summary.months != months_before;
+    if should_save {
+        if had_existing_days && archive_existed {
+            archive::force_backup()?;
+        }
+        archive::save_summary(&summary)?;
+    }
     Ok(RebuildStats {
         updated,
+        changed,
+        saved: should_save,
         total_days: summary.days.len(),
     })
 }

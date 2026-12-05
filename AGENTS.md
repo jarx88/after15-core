@@ -21,7 +21,7 @@ after15-core/
 │   ├── report.rs      # Terminal tables (tabled crate), colored output
 │   ├── archive.rs     # Persists to ~/.local/share/claude-overtime/
 │   └── pdf.rs         # PDF generation (printpdf, Liberation fonts)
-├── Cargo.toml         # Dependencies, release profile (LTO+strip)
+├── Cargo.toml         # Dependencies, release profile (opt-level=3, thin LTO, strip)
 └── Cargo.lock         # Pinned versions
 ```
 
@@ -122,6 +122,5 @@ cargo clippy -- -D warnings
 
 - **Edition 2024 in Cargo.toml** - may need update to "2021" for older rustc
 - **No CI/CD** - manual build/test workflow
-- **14 unit tests** covering schedule, overtime, jsonl modules
-- **report.rs, archive.rs, pdf.rs** have no tests (I/O heavy)
-- **Release profile**: aggressive optimization (LTO, strip, opt-level="z")
+- **Unit & integration tests** covering schedule, overtime, jsonl, jsonl_cache, presence, pdf, report, tui, and web modules
+- **Release profile**: optimized for speed (opt-level=3, thin LTO, strip)
